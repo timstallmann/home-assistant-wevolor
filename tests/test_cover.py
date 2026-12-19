@@ -1,7 +1,8 @@
 """Tests for experimental timed cover positioning."""
 
+import asyncio
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -246,6 +247,9 @@ async def test_failed_timed_stop_is_logged_not_raised(
     cover._wevolor.stop_blinds.assert_awaited_once_with([1])
     assert not cover.is_closing
     assert "Timed stop failed" in caplog.text
+    # The blind most likely kept closing: snap to the endpoint, un-anchored.
+    assert cover.current_cover_position == MIN_POSITION
+    assert not cover._is_anchored_at(MIN_POSITION)
 
 
 async def test_failed_tilt_raises(hass) -> None:
@@ -427,3 +431,267 @@ async def test_tilt_keeps_anchor(hass, fake_clock) -> None:
     await cover.async_set_cover_position(position=100)
 
     assert cast(AsyncMock, cover._wevolor).open_blinds.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# C2-C10: lifecycle, races, timing, failure paths, restore
+# ---------------------------------------------------------------------------
+
+
+class _Gate:
+    """Blocks a hub call until released; use ``gate.call`` as side effect.
+
+    (Pass the bound coroutine *method*: AsyncMock doesn't await an instance
+    whose ``__call__`` is async, which would hang ``started.wait()``.)
+    """
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.error = error
+
+    async def call(self, *args: Any) -> None:
+        self.started.set()
+        await self.release.wait()
+        if self.error is not None:
+            raise self.error
+
+
+async def test_reverse_direction_mid_move(cover, fake_clock) -> None:
+    """Reversing mid-move starts from the estimate and drops the old timer."""
+    await cover.async_close_cover()
+    await fake_clock.advance(3.0)
+    assert cover.current_cover_position == 70
+
+    await cover.async_set_cover_position(position=90)
+
+    cover._wevolor.open_blinds.assert_awaited_once_with([1])
+    assert cover.is_opening
+    # 70 -> 90 = 2 s; the original close completion (at 10 s) must not fire.
+    await fake_clock.advance(2.0)
+    cover._wevolor.stop_blinds.assert_awaited_once_with([1])
+    assert cover.current_cover_position == 90
+    await fake_clock.advance(10.0)
+    assert cover.current_cover_position == 90
+    assert not cover.is_closing
+
+
+async def test_set_position_to_estimate_while_moving_stops(cover, fake_clock) -> None:
+    """Asking for the position the blind is passing right now stops it there."""
+    await cover.async_close_cover()
+    await fake_clock.advance(4.0)
+
+    await cover.async_set_cover_position(position=60)
+
+    cover._wevolor.stop_blinds.assert_awaited_once_with([1])
+    assert not cover.is_closing
+    assert cover.current_cover_position == 60
+
+
+async def test_stop_during_request_wins(cover, fake_clock) -> None:
+    """A stop issued while the move request is in flight cancels tracking."""
+    gate = _Gate()
+    cover._wevolor.close_blinds.side_effect = gate.call
+    move = asyncio.create_task(cover.async_set_cover_position(position=50))
+    await gate.started.wait()
+    assert cover.is_closing
+
+    await cover.async_stop_cover()
+    gate.release.set()
+    await move
+
+    assert not cover.is_closing
+    assert cover._completion_unsub is None
+    assert cover.current_cover_position == MAX_POSITION
+    await fake_clock.advance(10.0)
+    # Only the explicit stop; no timed stop from the superseded move.
+    cover._wevolor.stop_blinds.assert_awaited_once_with([1])
+    assert cover.current_cover_position == MAX_POSITION
+
+
+async def test_superseded_failure_keeps_newer_state(cover, fake_clock) -> None:
+    """A move that fails after being superseded doesn't clobber the newer move."""
+    gate = _Gate(error=HomeAssistantError("boom"))
+    cover._wevolor.close_blinds.side_effect = gate.call
+    move = asyncio.create_task(cover.async_set_cover_position(position=50))
+    await gate.started.wait()
+
+    cover._current_position = 50
+    await cover.async_set_cover_position(position=80)
+    assert cover.is_opening
+    gate.release.set()
+    with pytest.raises(HomeAssistantError):
+        await move
+
+    assert cover.is_opening
+    await fake_clock.advance(3.0)
+    assert cover.current_cover_position == 80
+
+
+async def test_estimate_starts_after_slow_request(cover, fake_clock) -> None:
+    """Estimate and timer both start once the hub accepted the command."""
+
+    async def slow_close(*args: Any) -> None:
+        await asyncio.sleep(2.0)
+
+    cover._wevolor.close_blinds.side_effect = slow_close
+    move = asyncio.create_task(cover.async_set_cover_position(position=50))
+    await fake_clock.advance(2.0)
+    await move
+    # The request took 2 s, but the estimate hasn't moved yet.
+    assert cover.current_cover_position == MAX_POSITION
+
+    await fake_clock.advance(4.9)
+    cover._wevolor.stop_blinds.assert_not_awaited()
+    assert cover.current_cover_position == 51
+    await fake_clock.advance(0.1)
+    cover._wevolor.stop_blinds.assert_awaited_once_with([1])
+    assert cover.current_cover_position == 50
+
+
+async def test_failed_opening_timed_stop_snaps_open(cover, fake_clock) -> None:
+    """A failed timed stop while opening snaps the estimate to fully open."""
+    cover._current_position = 20
+    cover._wevolor.stop_blinds.side_effect = HomeAssistantError("boom")
+
+    await cover.async_set_cover_position(position=50)
+    await fake_clock.advance(3.0)
+
+    assert cover.current_cover_position == MAX_POSITION
+    # Not anchored: set_position(100) sends to make sure.
+    await cover.async_set_cover_position(position=100)
+    assert cover._wevolor.open_blinds.await_count == 2
+
+
+async def test_failed_partial_move_keeps_position(cover, fake_clock) -> None:
+    """A failed partial move keeps the previous estimate even if it was slow."""
+
+    async def slow_fail(*args: Any) -> None:
+        await asyncio.sleep(3.0)
+        raise HomeAssistantError("timeout")
+
+    cover._current_position = 80
+    cover._wevolor.close_blinds.side_effect = slow_fail
+    move = asyncio.create_task(cover.async_set_cover_position(position=50))
+    await fake_clock.advance(3.0)
+    with pytest.raises(HomeAssistantError):
+        await move
+
+    assert not cover.is_closing
+    assert cover.current_cover_position == 80
+    assert cover.extra_state_attributes is None
+
+
+async def test_current_cover_position_has_no_side_effects(cover, fake_clock) -> None:
+    """Reading the position mid-move doesn't mutate the stored estimate."""
+    await cover.async_close_cover()
+    await fake_clock.advance(2.0)
+
+    assert cover.current_cover_position == 80
+    assert cover.is_closed is False
+    assert cover._current_position == MAX_POSITION
+
+
+async def test_extra_state_attributes_without_current_position(
+    cover, fake_clock
+) -> None:
+    """current_position comes from HA itself; extras only describe the move."""
+    assert cover.extra_state_attributes is None
+
+    await cover.async_set_cover_position(position=50)
+
+    assert cover.extra_state_attributes == {
+        "target_position": 50,
+        "movement_direction": "closing",
+    }
+    assert cover.state_attributes["current_position"] == MAX_POSITION
+
+
+@pytest.mark.parametrize("raw", ["garbage", None, float("nan"), [1]])
+async def test_restore_ignores_invalid_position(hass, raw) -> None:
+    """Bad restored values keep the default instead of crashing."""
+    cover = _create_cover(hass)
+    cover.async_get_last_state = AsyncMock(
+        return_value=SimpleNamespace(attributes={"current_position": raw})
+    )
+
+    await cover.async_added_to_hass()
+
+    assert cover.current_cover_position == MAX_POSITION
+
+
+async def test_restore_clamps_position(hass) -> None:
+    """Restored values are clamped to 0-100."""
+    cover = _create_cover(hass)
+    cover.async_get_last_state = AsyncMock(
+        return_value=SimpleNamespace(attributes={"current_position": "142.6"})
+    )
+
+    await cover.async_added_to_hass()
+
+    assert cover.current_cover_position == MAX_POSITION
+
+
+async def test_restore_skipped_with_experimental_off(hass) -> None:
+    """Without experimental positioning nothing is restored or reported."""
+    cover = _create_cover(hass, experimental_positioning=False)
+    cover.async_get_last_state = AsyncMock(
+        return_value=SimpleNamespace(attributes={"current_position": 37})
+    )
+
+    await cover.async_added_to_hass()
+
+    cover.async_get_last_state.assert_not_awaited()
+    assert cover.current_cover_position is None
+    assert cover.extra_state_attributes is None
+
+
+async def test_experimental_without_travel_time_tracks_nothing(
+    hass, fake_clock
+) -> None:
+    """Experimental on but no travel time: commands send, no motion tracking."""
+    cover = _create_cover(hass)
+    cover._full_travel_time_secs = None
+
+    await cover.async_close_cover()
+
+    cast(AsyncMock, cover._wevolor).close_blinds.assert_awaited_once_with([1])
+    assert not cover.is_closing
+    assert cover._completion_unsub is None
+
+
+async def test_will_remove_cancels_timer_and_inflight(cover, fake_clock) -> None:
+    """Removal cancels the completion timer and orphans in-flight requests."""
+    await cover.async_set_cover_position(position=50)
+    await fake_clock.advance(1.0)
+
+    await cover.async_will_remove_from_hass()
+
+    assert cover._completion_unsub is None
+    await fake_clock.advance(10.0)
+    cover._wevolor.stop_blinds.assert_not_awaited()
+
+    gate = _Gate()
+    cover._wevolor.open_blinds.side_effect = gate.call
+    move = asyncio.create_task(cover.async_open_cover())
+    await gate.started.wait()
+    await cover.async_will_remove_from_hass()
+    gate.release.set()
+    await move
+    assert cover._completion_unsub is None
+
+
+async def test_treat_favorite_partial_close_uses_close(hass, fake_clock) -> None:
+    """With treat_favorite_as_closed, partial moves still use real close + stop."""
+    cover = _create_cover(hass, treat_favorite_as_closed=True)
+    client = cast(AsyncMock, cover._wevolor)
+
+    await cover.async_set_cover_position(position=50)
+    await fake_clock.advance(5.0)
+
+    client.close_blinds.assert_awaited_once_with([1])
+    client.favorite_blinds.assert_not_awaited()
+    client.stop_blinds.assert_awaited_once_with([1])
+
+    await cover.async_set_cover_position(position=0)
+    client.favorite_blinds.assert_awaited_once_with([1])

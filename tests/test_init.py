@@ -3,7 +3,11 @@
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.helpers import device_registry
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.core import State
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    mock_restore_cache,
+)
 from homeassistant.helpers import entity_registry
 
 from custom_components.wevolor.const import (
@@ -266,3 +270,19 @@ async def test_reload_during_timed_move_cancels_completion(hass, fake_clock) -> 
     await fake_clock.advance(20.0)
     hub.stop_blinds.assert_not_awaited()
     assert hass.states.get("cover.wevolor_all_blinds") is reloaded
+
+
+async def test_restart_restores_ha_current_position(hass) -> None:
+    """The estimate is restored from HA's own current_position attribute."""
+    mock_restore_cache(
+        hass,
+        [State("cover.wevolor_all_blinds", "open", {"current_position": 37})],
+    )
+    hub = AsyncMock()
+    await _setup_experimental(hass, hub)
+
+    state = hass.states.get("cover.wevolor_all_blinds")
+    assert state.attributes["current_position"] == 37
+    # No duplicate/extra position attributes when idle.
+    assert "target_position" not in state.attributes
+    assert "movement_direction" not in state.attributes

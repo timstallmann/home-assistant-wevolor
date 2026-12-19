@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 import logging
+import math
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from homeassistant.components.cover import (
+    ATTR_CURRENT_POSITION,
     ATTR_POSITION,
     CoverDeviceClass,
     CoverEntity,
@@ -70,7 +72,27 @@ async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entitie
 
 
 class WevolorShade(CoverEntity, RestoreEntity):
-    """Cover entity for control of Wevolor remote channel."""
+    """Cover entity for control of Wevolor remote channel.
+
+    The Wevolor hub is fire-and-forget: it reports no position. With the
+    (opt-in) experimental positioning the entity estimates the position from
+    the configured full travel time:
+
+    * A move's estimate starts when the hub has *accepted* the command, and
+      the completion timer runs for exactly the remaining travel time from
+      there, so estimate and timer always agree.
+    * Every command bumps a move sequence number. Anything that finishes
+      after a newer command was issued (a slow HTTP call, a timed stop, an
+      unload) leaves the state alone.
+    * A position reached by a command we sent successfully is *anchored* for
+      ANCHOR_TTL_SECS; see ``async_set_cover_position``.
+
+    With ``treat_favorite_as_closed`` the Favorite command replaces Close and
+    the favorite position is reported as 0 %. Timed positioning then works on
+    a scale from the favorite position (0 %) to fully open (100 %): partial
+    moves use the real Close/Open commands plus a timed Stop, so the
+    configured/calibrated travel time must be the open <-> favorite time.
+    """
 
     _attr_assumed_state = True
     _channels: list[int]
@@ -108,17 +130,22 @@ class WevolorShade(CoverEntity, RestoreEntity):
             CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
         )
         self._attr_unique_id = "cover.wevolor_" + name
-        self._current_position: int | None = (
-            MAX_POSITION if experimental_positioning else None
-        )
+        # Estimated position when idle / at the start of the current move.
+        # Only exposed with experimental positioning; assumed fully open until
+        # restored or moved.
+        self._current_position: int = MAX_POSITION
         self._target_position: int | None = None
         self._movement_direction: MovementDirection | None = None
+        # Set once the hub has accepted the move command (None while pending).
         self._movement_started_monotonic: float | None = None
         self._movement_start_position: int | None = None
         self._completion_unsub: CALLBACK_TYPE | None = None
         # Position confirmed by a successfully sent command and when (monotonic).
         self._anchor_position: int | None = None
         self._anchor_monotonic: float | None = None
+        # Bumped by every command; async completions compare against it and
+        # bail out if a newer command (or removal) happened meanwhile.
+        self._move_seq = 0
 
         if experimental_positioning and full_travel_time_secs is not None:
             self._attr_supported_features |= CoverEntityFeature.SET_POSITION
@@ -141,23 +168,38 @@ class WevolorShade(CoverEntity, RestoreEntity):
         if last_state is None:
             return
 
-        restored_position = last_state.attributes.get("current_position")
-        if restored_position is None:
-            restored_position = last_state.attributes.get("current_cover_position")
-
-        if restored_position is not None:
-            self._current_position = max(
-                MIN_POSITION,
-                min(MAX_POSITION, round(float(restored_position))),
+        # HA's own cover state attribute (ATTR_CURRENT_POSITION).
+        raw_position = last_state.attributes.get(ATTR_CURRENT_POSITION)
+        if raw_position is None:
+            return
+        try:
+            restored_position = float(raw_position)
+        except (TypeError, ValueError):
+            restored_position = math.nan
+        if not math.isfinite(restored_position):
+            _LOGGER.debug(
+                "Ignoring invalid restored position %r for Wevolor cover %s",
+                raw_position,
+                self.entity_id,
             )
+            return
+        # Restored positions are never anchored: the first command after a
+        # restart always reaches the hub.
+        self._current_position = self._clamp_position(restored_position)
 
     async def async_will_remove_from_hass(self) -> None:
-        """Cancel the completion timer on unload/removal (no stop is sent)."""
+        """Cancel the completion timer on unload/removal (no stop is sent).
+
+        Bumping the move sequence also orphans a command still in flight, so
+        it won't schedule anything or write state once it returns.
+        """
+        self._move_seq += 1
         self._clear_motion_state()
         await super().async_will_remove_from_hass()
 
-    async def async_stop_cover(self, **kwargs):
+    async def async_stop_cover(self, **kwargs: Any) -> None:
         """Stop motion."""
+        self._move_seq += 1
         # A position derived from a stop is only an estimate: un-anchor it.
         self._clear_anchor()
         _LOGGER.debug(
@@ -172,68 +214,31 @@ class WevolorShade(CoverEntity, RestoreEntity):
         self.async_write_ha_state()
         await self._wevolor.stop_blinds(self._channels)
 
-    async def async_open_cover(self, **kwargs):
-        """Open the cover."""
-        if self._supports_positioning:
-            current_position = self.current_cover_position
-            if current_position is None:
-                current_position = self._current_position or MIN_POSITION
-            self._target_position = MAX_POSITION
-        self._begin_motion("opening")
-        _LOGGER.debug(
-            "Opening Wevolor cover %s; current=%s target=%s supports_positioning=%s",
-            self.entity_id,
-            current_position if self._supports_positioning else None,
-            self._target_position,
-            self._supports_positioning,
-        )
-        self.async_write_ha_state()
-        try:
-            await self._wevolor.open_blinds(self._channels)
-        except HomeAssistantError:
-            self._abandon_motion("open")
-            raise
-        if self._supports_positioning:
-            self._schedule_completion_for_duration(
-                self._travel_time_for_delta(MAX_POSITION - current_position),
-                MAX_POSITION,
-                send_stop=False,
-            )
+    async def async_open_cover(self, **kwargs: Any) -> None:
+        """Open the cover. Always sends the command."""
+        await self._async_move("opening", MAX_POSITION, send_stop=False)
 
-    async def async_close_cover(self, **kwargs):
-        """Close the cover."""
-        if self._supports_positioning:
-            current_position = self.current_cover_position
-            if current_position is None:
-                current_position = self._current_position or MAX_POSITION
-            self._target_position = MIN_POSITION
-        self._begin_motion("closing")
-        _LOGGER.debug(
-            "Closing Wevolor cover %s; current=%s target=%s supports_positioning=%s treat_favorite_as_closed=%s",
-            self.entity_id,
-            current_position if self._supports_positioning else None,
-            self._target_position,
-            self._supports_positioning,
-            self._treat_favorite_as_closed,
-        )
-        self.async_write_ha_state()
-        try:
-            if self._treat_favorite_as_closed:
-                await self._wevolor.favorite_blinds(self._channels)
-            else:
-                await self._wevolor.close_blinds(self._channels)
-        except HomeAssistantError:
-            self._abandon_motion("close")
-            raise
-        if self._supports_positioning:
-            self._schedule_completion_for_duration(
-                self._travel_time_for_delta(current_position - MIN_POSITION),
-                MIN_POSITION,
-                send_stop=False,
-            )
+    async def async_close_cover(self, **kwargs: Any) -> None:
+        """Close the cover (Favorite if treat_favorite_as_closed). Always sends."""
+        await self._async_move("closing", MIN_POSITION, send_stop=False)
 
-    async def async_set_cover_position(self, **kwargs) -> None:
-        """Move the cover to an estimated position."""
+    async def async_set_cover_position(self, **kwargs: Any) -> None:
+        """Move the cover to an estimated position.
+
+        Skip rules (no HTTP call):
+
+        * Anchored: the cover is idle and the target equals a position that a
+          successfully sent command (full open/close, or a timed move whose
+          stop succeeded) put it in less than ANCHOR_TTL_SECS ago. Stop,
+          Favorite, any new move and a restart clear the anchor.
+        * Not anchored, partial target equal to the idle estimate: nothing to
+          do (a zero-length timed move can't re-anchor a partial position).
+
+        Not-anchored endpoints (0/100) always send, delegating to close/open,
+        which re-anchors the estimate. A target equal to the estimate while
+        moving stops the cover there. Explicit open_cover/close_cover never
+        skip.
+        """
         if not self._supports_positioning:
             return
 
@@ -269,12 +274,8 @@ class WevolorShade(CoverEntity, RestoreEntity):
             await self.async_open_cover(**kwargs)
             return
 
-        current_position = self.current_cover_position
-        if current_position is None:
-            current_position = self._current_position
-        if current_position is None:
-            current_position = MAX_POSITION
-
+        moving = self._movement_direction is not None
+        current_position = self._estimated_position()
         position_delta = target_position - current_position
         _LOGGER.debug(
             "Set position requested for Wevolor cover %s; current=%s target=%s delta=%s",
@@ -284,6 +285,10 @@ class WevolorShade(CoverEntity, RestoreEntity):
             position_delta,
         )
         if abs(position_delta) < MIN_POSITION_DELTA:
+            if moving:
+                # The blind is passing the requested position right now.
+                await self.async_stop_cover()
+                return
             # Partial target equal to an un-anchored estimate: nothing to do.
             # Sending a timed move of zero length cannot re-anchor a partial
             # position anyway (only endpoints are physical references).
@@ -295,41 +300,17 @@ class WevolorShade(CoverEntity, RestoreEntity):
             return
 
         direction: MovementDirection = "opening" if position_delta > 0 else "closing"
-        self._target_position = target_position
-        self._begin_motion(direction)
-        self.async_write_ha_state()
+        await self._async_move(direction, target_position, send_stop=True)
 
-        try:
-            if direction == "opening":
-                await self._wevolor.open_blinds(self._channels)
-            else:
-                await self._wevolor.close_blinds(self._channels)
-        except HomeAssistantError:
-            self._abandon_motion(f"move ({direction})")
-            raise
-
-        _LOGGER.debug(
-            "Scheduled partial move for Wevolor cover %s; direction=%s duration=%.3fs target=%s",
-            self.entity_id,
-            direction,
-            self._travel_time_for_delta(abs(position_delta)),
-            target_position,
-        )
-        self._schedule_completion_for_duration(
-            self._travel_time_for_delta(abs(position_delta)),
-            target_position,
-            send_stop=True,
-        )
-
-    async def async_open_cover_tilt(self, **kwargs):
+    async def async_open_cover_tilt(self, **kwargs: Any) -> None:
         """Open tilt."""
         await self._wevolor.open_blinds_tilt(self._channels)
 
-    async def async_close_cover_tilt(self, **kwargs):
+    async def async_close_cover_tilt(self, **kwargs: Any) -> None:
         """Close tilt."""
         await self._wevolor.close_blinds_tilt(self._channels)
 
-    async def async_stop_cover_tilt(self, **kwargs):
+    async def async_stop_cover_tilt(self, **kwargs: Any) -> None:
         """Stop tilt."""
         await self._wevolor.stop_blinds_tilt(self._channels)
 
@@ -338,16 +319,15 @@ class WevolorShade(CoverEntity, RestoreEntity):
         """Return the estimated current cover position."""
         if not self._experimental_positioning:
             return None
-
-        self._sync_current_position()
-        return self._current_position
+        return self._estimated_position()
 
     @property
     def is_closed(self) -> bool | None:
-        """Since Wevolor does not expose any status, return None here."""
-        if self._experimental_positioning and self.current_cover_position is not None:
-            return self.current_cover_position == MIN_POSITION
-        return None
+        """Return the estimated closed state (None without positioning)."""
+        position = self.current_cover_position
+        if position is None:
+            return None
+        return position == MIN_POSITION
 
     @property
     def is_opening(self) -> bool | None:
@@ -361,29 +341,80 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, int | str] | None:
-        """Expose debug-friendly implied-position state."""
-        if not self._experimental_positioning or self._current_position is None:
+        """Expose the in-flight move (the position itself is current_position)."""
+        if not self._experimental_positioning:
             return None
 
-        attributes: dict[str, int | str] = {
-            "current_position": self._current_position,
-        }
+        attributes: dict[str, int | str] = {}
         if self._target_position is not None:
             attributes["target_position"] = self._target_position
         if self._movement_direction is not None:
             attributes["movement_direction"] = self._movement_direction
-        return attributes
+        return attributes or None
 
-    def _begin_motion(self, direction: MovementDirection) -> None:
-        """Start tracking cover motion."""
-        if not self._experimental_positioning:
+    async def _async_move(
+        self,
+        direction: MovementDirection,
+        target_position: int,
+        *,
+        send_stop: bool,
+    ) -> None:
+        """Send open/close (or favorite) and track the resulting move.
+
+        ``send_stop`` is True for partial moves (timed stop at the target)
+        and False for full moves (the motor stops at the endpoint itself).
+        """
+        seq = self._begin_motion(direction, target_position)
+        _LOGGER.debug(
+            "Moving Wevolor cover %s; direction=%s current=%s target=%s "
+            "supports_positioning=%s treat_favorite_as_closed=%s",
+            self.entity_id,
+            direction,
+            self._current_position,
+            target_position,
+            self._supports_positioning,
+            self._treat_favorite_as_closed,
+        )
+        self.async_write_ha_state()
+        try:
+            if direction == "opening":
+                await self._wevolor.open_blinds(self._channels)
+            elif self._treat_favorite_as_closed and not send_stop:
+                await self._wevolor.favorite_blinds(self._channels)
+            else:
+                await self._wevolor.close_blinds(self._channels)
+        except HomeAssistantError:
+            if seq == self._move_seq:
+                self._abandon_motion(direction)
+            raise
+        if seq != self._move_seq:
+            # Stopped/superseded/removed while the request was in flight: the
+            # newer command owns the state now; no anchor, no timer.
+            _LOGGER.debug(
+                "Wevolor cover %s %s superseded during request; not tracking",
+                self.entity_id,
+                direction,
+            )
             return
+        if self._supports_positioning:
+            self._start_timed_motion(seq, target_position, send_stop=send_stop)
+
+    def _begin_motion(self, direction: MovementDirection, target_position: int) -> int:
+        """Mark a move as requested; return its sequence number.
+
+        The estimate doesn't advance until the hub accepts the command
+        (``_start_timed_motion``), so a failed or slow request doesn't skew it.
+        """
+        self._move_seq += 1
+        if not self._supports_positioning:
+            return self._move_seq
 
         self._sync_current_position()
         self._cancel_scheduled_stop()
         self._clear_anchor()
         self._movement_direction = direction
-        self._movement_started_monotonic = time.monotonic()
+        self._target_position = target_position
+        self._movement_started_monotonic = None
         self._movement_start_position = self._current_position
         _LOGGER.debug(
             "Begin motion for Wevolor cover %s; direction=%s start_position=%s",
@@ -391,16 +422,35 @@ class WevolorShade(CoverEntity, RestoreEntity):
             direction,
             self._movement_start_position,
         )
+        return self._move_seq
 
-    def _sync_current_position(self) -> None:
-        """Update the implied position based on elapsed motion time."""
+    def _start_timed_motion(
+        self, seq: int, target_position: int, *, send_stop: bool
+    ) -> None:
+        """Start the estimate and the completion timer once the hub accepted.
+
+        Both start at the same instant, so the estimate reaches the target
+        exactly when the timer fires (no skew from the HTTP round trip).
+        """
+        start_position = self._current_position
+        self._movement_start_position = start_position
+        self._movement_started_monotonic = time.monotonic()
+        self._schedule_completion_for_duration(
+            seq,
+            self._travel_time_for_delta(abs(target_position - start_position)),
+            target_position,
+            send_stop=send_stop,
+        )
+
+    def _estimated_position(self) -> int:
+        """Return the position implied by elapsed motion time (no side effects)."""
         if (
             not self._supports_positioning
             or self._movement_direction is None
             or self._movement_started_monotonic is None
             or self._movement_start_position is None
         ):
-            return
+            return self._current_position
 
         elapsed_seconds = max(0.0, time.monotonic() - self._movement_started_monotonic)
         # _supports_positioning (checked above) guarantees this is non-None and > 0.
@@ -413,17 +463,18 @@ class WevolorShade(CoverEntity, RestoreEntity):
             if self._movement_direction == "opening"
             else -elapsed_position_delta
         )
-        current_position = self._clamp_position(
-            self._movement_start_position + signed_delta
-        )
+        position = self._clamp_position(self._movement_start_position + signed_delta)
 
         if self._target_position is not None:
             if self._movement_direction == "opening":
-                current_position = min(current_position, self._target_position)
+                position = min(position, self._target_position)
             else:
-                current_position = max(current_position, self._target_position)
+                position = max(position, self._target_position)
+        return position
 
-        self._current_position = current_position
+    def _sync_current_position(self) -> None:
+        """Store the elapsed-time estimate as the current position."""
+        self._current_position = self._estimated_position()
 
     def _abandon_motion(self, command: str) -> None:
         """Drop the motion started for a command the hub did not accept."""
@@ -432,8 +483,8 @@ class WevolorShade(CoverEntity, RestoreEntity):
             command,
             self.entity_id,
         )
-        # The blind did not move: keep the position from before the command
-        # (no elapsed-time sync, the request itself may have taken seconds).
+        # The estimate never started advancing, so the position from before
+        # the command is kept as is.
         self._clear_motion_state()
         self.async_write_ha_state()
 
@@ -478,6 +529,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
     def _schedule_completion_for_duration(
         self,
+        seq: int,
         duration_seconds: float,
         target_position: int | None,
         *,
@@ -501,7 +553,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
         @callback
         def _completion_due(_now: datetime) -> None:
             self._completion_unsub = None
-            self._complete_motion(target_position, send_stop=send_stop)
+            self._complete_motion(seq, target_position, send_stop=send_stop)
 
         self._completion_unsub = async_call_later(
             self.hass, max(0.0, duration_seconds), _completion_due
@@ -510,11 +562,15 @@ class WevolorShade(CoverEntity, RestoreEntity):
     @callback
     def _complete_motion(
         self,
-        target_position: int | None,
+        seq: int,
+        target_position: int,
         *,
         send_stop: bool,
     ) -> None:
         """Finish a timed move: snap to the target, then stop if partial."""
+        if seq != self._move_seq:
+            return
+        direction = self._movement_direction
         _LOGGER.debug(
             "Handling scheduled completion for Wevolor cover %s; current=%s target=%s send_stop=%s",
             self.entity_id,
@@ -522,9 +578,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
             target_position,
             send_stop,
         )
-        self._sync_current_position()
-        if target_position is not None:
-            self._current_position = target_position
+        self._current_position = target_position
         self._clear_motion_state()
         self.async_write_ha_state()
         if not send_stop:
@@ -532,11 +586,13 @@ class WevolorShade(CoverEntity, RestoreEntity):
             self._set_anchor()
             return
         self.hass.async_create_background_task(
-            self._async_send_timed_stop(),
+            self._async_send_timed_stop(seq, direction),
             name=f"wevolor timed stop {self.entity_id}",
         )
 
-    async def _async_send_timed_stop(self) -> None:
+    async def _async_send_timed_stop(
+        self, seq: int, direction: MovementDirection | None
+    ) -> None:
         """Send the stop that ends a partial move (background, not awaited)."""
         _LOGGER.debug("Issuing timed stop for Wevolor cover %s", self.entity_id)
         try:
@@ -546,8 +602,16 @@ class WevolorShade(CoverEntity, RestoreEntity):
             _LOGGER.error(
                 "Timed stop failed for Wevolor cover %s: %s", self.entity_id, err
             )
+            if seq == self._move_seq:
+                # The motor most likely kept going to the end of its travel.
+                # Not anchored: the next set_position to that endpoint sends.
+                self._current_position = (
+                    MAX_POSITION if direction == "opening" else MIN_POSITION
+                )
+                self.async_write_ha_state()
             return
-        self._set_anchor()
+        if seq == self._move_seq:
+            self._set_anchor()
 
     def _set_anchor(self) -> None:
         """Anchor the current estimate: a command we sent put the blind there."""
@@ -584,6 +648,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
             self.entity_id,
             self._current_position,
         )
+        self._move_seq += 1
         self._sync_current_position()
         self._clear_motion_state()
         self._clear_anchor()
