@@ -53,12 +53,13 @@ async def test_options_flow_saves_calibration(hass) -> None:
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
 
-    await hass.config_entries.options.async_init(
+    result = await hass.config_entries.options.async_init(
         entry.entry_id,
         data={OPTION_EXPERIMENTAL_POSITIONING: True},
     )
+    assert result["type"] == "form"
     result = await hass.config_entries.options.async_configure(
-        entry.entry_id,
+        result["flow_id"],
         {
             OPTION_EXPERIMENTAL_POSITIONING: True,
             OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
@@ -69,6 +70,7 @@ async def test_options_flow_saves_calibration(hass) -> None:
     assert result["data"] == {
         OPTION_EXPERIMENTAL_POSITIONING: True,
         OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
+        OPTION_TREAT_FAVORITE_AS_CLOSED: DEFAULT_TREAT_FAVORITE_AS_CLOSED,
     }
 
 

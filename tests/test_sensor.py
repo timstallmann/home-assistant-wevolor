@@ -1,6 +1,7 @@
 """Tests for the calibration status sensor and number availability gating."""
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -25,6 +26,8 @@ from custom_components.wevolor.sensor import (
     WevolorCalibrationStatusSensor,
 )
 from custom_components.wevolor.number import WevolorObservedOpenPercentNumber
+
+from .common import DummyCover
 
 
 _COMMON_DATA = {
@@ -93,7 +96,7 @@ async def test_sensor_not_created_when_experimental_off(hass) -> None:
 
 
 def _make_coordinator(hass) -> WevolorCalibrationCoordinator:
-    """Build a minimal coordinator for sensor unit tests."""
+    """Build a minimal coordinator (with a registered cover) for unit tests."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={},
@@ -102,8 +105,11 @@ def _make_coordinator(hass) -> WevolorCalibrationCoordinator:
             OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
         },
     )
-    runtime_data = WevolorRuntimeData(entry=entry, client=SimpleNamespace())
-    return WevolorCalibrationCoordinator(hass, runtime_data)
+    entry.add_to_hass(hass)
+    runtime_data = WevolorRuntimeData(entry=entry, client=cast(Any, SimpleNamespace()))
+    coordinator = WevolorCalibrationCoordinator(hass, runtime_data)
+    coordinator.register_cover(cast(Any, DummyCover()))
+    return coordinator
 
 
 def _make_sensor(coordinator) -> WevolorCalibrationStatusSensor:
@@ -195,18 +201,7 @@ def test_number_available_when_awaiting_observation(hass) -> None:
 
 async def test_number_unavailable_after_submission(hass) -> None:
     """Number entity should become unavailable again once the observation is submitted."""
-    from types import SimpleNamespace
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={},
-        options={
-            OPTION_EXPERIMENTAL_POSITIONING: True,
-            OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
-        },
-    )
-    runtime_data = WevolorRuntimeData(entry=entry, client=SimpleNamespace())
-    coordinator = WevolorCalibrationCoordinator(hass, runtime_data)
+    coordinator = _make_coordinator(hass)
 
     # Simulate the coordinator being in the awaiting_observation window
     coordinator.active = True
@@ -226,18 +221,7 @@ async def test_number_unavailable_after_submission(hass) -> None:
 
 async def test_sensor_status_transitions(hass) -> None:
     """Sensor native_value should track status changes pushed by the coordinator."""
-    from types import SimpleNamespace
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={},
-        options={
-            OPTION_EXPERIMENTAL_POSITIONING: True,
-            OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
-        },
-    )
-    runtime_data = WevolorRuntimeData(entry=entry, client=SimpleNamespace())
-    coordinator = WevolorCalibrationCoordinator(hass, runtime_data)
+    coordinator = _make_coordinator(hass)
     sensor = _make_sensor(coordinator)
 
     assert sensor.native_value == "idle"

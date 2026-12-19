@@ -1,8 +1,10 @@
 """Tests for experimental timed cover positioning."""
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from homeassistant.components.cover import CoverEntityFeature
 
 from custom_components.wevolor.cover import MAX_POSITION, MIN_POSITION, WevolorShade
@@ -13,15 +15,16 @@ def _create_cover(
     *,
     full_travel_time_secs: float = 10.0,
     treat_favorite_as_closed: bool = False,
+    experimental_positioning: bool = True,
 ) -> WevolorShade:
-    """Create a cover entity with mocked runtime dependencies."""
+    """Create a cover entity with a mocked client (all commands succeed)."""
     client = AsyncMock()
     cover = WevolorShade(
         client,
         host="192.168.1.1",
         channels=[1],
         name="office",
-        experimental_positioning=True,
+        experimental_positioning=experimental_positioning,
         full_travel_time_secs=full_travel_time_secs,
         treat_favorite_as_closed=treat_favorite_as_closed,
     )
@@ -31,6 +34,12 @@ def _create_cover(
     return cover
 
 
+@pytest.fixture
+def cover(hass, fake_clock) -> WevolorShade:
+    """Experimental-positioning cover (10 s travel) driven by the fake clock."""
+    return _create_cover(hass)
+
+
 async def test_experimental_cover_supports_set_position(hass) -> None:
     """Experimental positioning should expose set-position support."""
     cover = _create_cover(hass)
@@ -38,80 +47,106 @@ async def test_experimental_cover_supports_set_position(hass) -> None:
     assert cover.supported_features & CoverEntityFeature.SET_POSITION
 
 
-async def test_set_cover_position_schedules_timed_stop(hass, monkeypatch) -> None:
-    """Moving to an intermediate position should schedule a timed stop."""
-    cover = _create_cover(hass)
-    scheduled = {}
+async def test_non_experimental_cover_has_no_position(hass) -> None:
+    """Without experimental positioning, the cover reports no position."""
+    cover = _create_cover(hass, experimental_positioning=False)
 
-    monotonic = Mock(side_effect=[10.0, 10.0])
-    monkeypatch.setattr("custom_components.wevolor.cover.time.monotonic", monotonic)
+    assert not cover.supported_features & CoverEntityFeature.SET_POSITION
+    assert cover.current_cover_position is None
+    assert cover.is_closed is None
 
-    def _fake_async_call_later(_hass, duration, callback):
-        scheduled["duration"] = duration
-        scheduled["callback"] = callback
-        return lambda: scheduled.setdefault("cancelled", True)
 
-    monkeypatch.setattr(
-        "custom_components.wevolor.cover.async_call_later",
-        _fake_async_call_later,
-    )
+async def test_set_cover_position_schedules_timed_stop(cover, fake_clock) -> None:
+    """Moving to an intermediate position should stop after the computed time."""
+    await cover.async_set_cover_position(position=50)
+
+    cover._wevolor.close_blinds.assert_awaited_once_with([1])
+    assert cover.is_closing
+
+    # 100 -> 50 at 10 s full travel = 5 s; nothing happens before that.
+    await fake_clock.advance(4.9)
+    cover._wevolor.stop_blinds.assert_not_awaited()
+    assert cover.is_closing
+    assert cover.current_cover_position == 51
+
+    await fake_clock.advance(0.1)
+    cover._wevolor.stop_blinds.assert_awaited_once_with([1])
+    assert not cover.is_closing
+    assert cover.current_cover_position == 50
+
+
+async def test_set_cover_position_opening_direction(cover, fake_clock) -> None:
+    """Moving up to an intermediate position sends open then a timed stop."""
+    cover._current_position = 20
 
     await cover.async_set_cover_position(position=50)
 
-    assert scheduled["duration"] == 5.0
-    cover._wevolor.close_blinds.assert_awaited_once_with([1])
-
-    scheduled["callback"](None)
-    await hass.async_block_till_done()
-
+    cover._wevolor.open_blinds.assert_awaited_once_with([1])
+    assert cover.is_opening
+    await fake_clock.advance(3.0)
     cover._wevolor.stop_blinds.assert_awaited_once_with([1])
     assert cover.current_cover_position == 50
 
 
-async def test_stop_cover_persists_partial_progress(hass, monkeypatch) -> None:
+async def test_stop_cover_persists_partial_progress(cover, fake_clock) -> None:
     """Stopping mid-travel should keep the estimated partial position."""
-    cover = _create_cover(hass)
-
-    monotonic = Mock(side_effect=[10.0, 12.0])
-    monkeypatch.setattr("custom_components.wevolor.cover.time.monotonic", monotonic)
-    monkeypatch.setattr(
-        "custom_components.wevolor.cover.async_call_later",
-        lambda _hass, _duration, _callback: (lambda: None),
-    )
-
     await cover.async_close_cover()
+    await fake_clock.advance(2.0)
     await cover.async_stop_cover()
 
+    assert cover.current_cover_position == 80
+    assert not cover.is_closing
+    cover._wevolor.stop_blinds.assert_awaited_once_with([1])
+
+    # The cancelled completion must not fire later.
+    await fake_clock.advance(20.0)
     assert cover.current_cover_position == 80
     cover._wevolor.stop_blinds.assert_awaited_once_with([1])
 
 
-async def test_full_close_snaps_to_zero(hass, monkeypatch) -> None:
+async def test_full_close_snaps_to_zero(cover, fake_clock) -> None:
     """A full close command should reset the implied position to zero."""
-    cover = _create_cover(hass)
-    scheduled = {}
-
-    monotonic = Mock(side_effect=[5.0, 5.0])
-    monkeypatch.setattr("custom_components.wevolor.cover.time.monotonic", monotonic)
-
-    def _fake_async_call_later(_hass, duration, callback):
-        scheduled["duration"] = duration
-        scheduled["callback"] = callback
-        return lambda: None
-
-    monkeypatch.setattr(
-        "custom_components.wevolor.cover.async_call_later",
-        _fake_async_call_later,
-    )
-
     await cover.async_close_cover()
-    assert scheduled["duration"] == 10.0
+    cover._wevolor.close_blinds.assert_awaited_once_with([1])
 
-    scheduled["callback"](None)
-    await hass.async_block_till_done()
+    await fake_clock.advance(9.9)
+    assert cover.is_closing
 
+    await fake_clock.advance(0.1)
+    assert not cover.is_closing
     assert cover.current_cover_position == MIN_POSITION
+    assert cover.is_closed
     cover._wevolor.stop_blinds.assert_not_awaited()
+
+
+async def test_open_cover_snaps_back_to_full_open(cover, fake_clock) -> None:
+    """A full open command should reset the implied position to 100."""
+    cover._current_position = 25
+
+    await cover.async_open_cover()
+    cover._wevolor.open_blinds.assert_awaited_once_with([1])
+
+    # 25 -> 100 at 10 s full travel = 7.5 s.
+    await fake_clock.advance(7.4)
+    assert cover.is_opening
+    await fake_clock.advance(0.1)
+
+    assert not cover.is_opening
+    assert cover.current_cover_position == MAX_POSITION
+    cover._wevolor.stop_blinds.assert_not_awaited()
+
+
+async def test_failed_command_clears_motion_state(cover, fake_clock) -> None:
+    """If the hub rejects the command, no move is tracked or scheduled."""
+    cover._wevolor.close_blinds.return_value = False
+
+    await cover.async_set_cover_position(position=50)
+
+    assert not cover.is_closing
+    assert cover._scheduled_completion_task is None
+    await fake_clock.advance(10.0)
+    cover._wevolor.stop_blinds.assert_not_awaited()
+    assert cover.current_cover_position == MAX_POSITION
 
 
 async def test_async_added_to_hass_restores_last_position(hass) -> None:
@@ -126,50 +161,29 @@ async def test_async_added_to_hass_restores_last_position(hass) -> None:
     assert cover.current_cover_position == 37
 
 
-async def test_open_cover_snaps_back_to_full_open(hass, monkeypatch) -> None:
-    """A full open command should reset the implied position to 100."""
-    cover = _create_cover(hass)
-    cover._current_position = 25
-    scheduled = {}
-
-    monotonic = Mock(side_effect=[2.0, 2.0])
-    monkeypatch.setattr("custom_components.wevolor.cover.time.monotonic", monotonic)
-
-    def _fake_async_call_later(_hass, duration, callback):
-        scheduled["duration"] = duration
-        scheduled["callback"] = callback
-        return lambda: None
-
-    monkeypatch.setattr(
-        "custom_components.wevolor.cover.async_call_later",
-        _fake_async_call_later,
-    )
-
-    await cover.async_open_cover()
-    assert scheduled["duration"] == 7.5
-
-    scheduled["callback"](None)
-    await hass.async_block_till_done()
-
-    assert cover.current_cover_position == MAX_POSITION
-    cover._wevolor.stop_blinds.assert_not_awaited()
-
-
-async def test_close_cover_dispatches_favorite_when_option_on(hass) -> None:
+async def test_close_cover_dispatches_favorite_when_option_on(hass, fake_clock) -> None:
     """async_close_cover should call favorite_blinds when treat_favorite_as_closed is True."""
     cover = _create_cover(hass, treat_favorite_as_closed=True)
+    client = cast(AsyncMock, cover._wevolor)
 
     await cover.async_close_cover()
 
-    cover._wevolor.favorite_blinds.assert_awaited_once_with([1])
-    cover._wevolor.close_blinds.assert_not_awaited()
+    client.favorite_blinds.assert_awaited_once_with([1])
+    client.close_blinds.assert_not_awaited()
+    await fake_clock.advance(10.0)
+    assert cover.current_cover_position == MIN_POSITION
 
 
-async def test_close_cover_dispatches_normal_close_when_option_off(hass) -> None:
+async def test_close_cover_dispatches_normal_close_when_option_off(
+    hass, fake_clock
+) -> None:
     """async_close_cover should call close_blinds when treat_favorite_as_closed is False."""
     cover = _create_cover(hass, treat_favorite_as_closed=False)
+    client = cast(AsyncMock, cover._wevolor)
 
     await cover.async_close_cover()
 
-    cover._wevolor.close_blinds.assert_awaited_once_with([1])
-    cover._wevolor.favorite_blinds.assert_not_awaited()
+    client.close_blinds.assert_awaited_once_with([1])
+    client.favorite_blinds.assert_not_awaited()
+    await fake_clock.advance(10.0)
+    assert cover.current_cover_position == MIN_POSITION

@@ -1,4 +1,4 @@
-"""Test sensor for simple integration."""
+"""Tests for setting up the Wevolor integration."""
 
 from homeassistant.helpers import device_registry
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -21,8 +21,8 @@ from custom_components.wevolor.const import (
 )
 
 
-async def test_sensor(hass):
-    """Test sensor."""
+async def test_setup_creates_cover_and_favorite_button(hass):
+    """Default setup creates the cover and Favorite button on one device."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -48,10 +48,11 @@ async def test_sensor(hass):
     assert favorite_state
     registry = entity_registry.async_get(hass)
     devices = device_registry.async_get(hass)
-    all_entries = list(registry.entities.values())
-    assert len(all_entries) == 2
-    assert all_entries[0].entity_id == "cover.wevolor_all_blinds"
-    assert all_entries[1].entity_id == "button.wevolor_all_blinds_to_favorite_position"
+    entity_ids = {e.entity_id for e in registry.entities.values()}
+    assert entity_ids == {
+        "cover.wevolor_all_blinds",
+        "button.wevolor_all_blinds_to_favorite_position",
+    }
     all_devices = list(devices.devices.values())
     assert len(all_devices) == 1
     assert all_devices[0].name == "Wevolor all_blinds"
