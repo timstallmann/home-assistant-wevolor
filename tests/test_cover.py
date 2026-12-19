@@ -247,6 +247,44 @@ async def test_failed_stop_raises(cover, fake_clock) -> None:
         await cover.async_stop_cover()
 
 
+@pytest.mark.parametrize(
+    ("start", "target", "endpoint"),
+    [(MAX_POSITION, MIN_POSITION, MIN_POSITION), (20, MAX_POSITION, MAX_POSITION)],
+)
+async def test_failed_stop_mid_move_snaps_to_endpoint(
+    cover, fake_clock, start, target, endpoint
+) -> None:
+    """A manual stop that fails mid-move assumes the blind ran to its end."""
+    cover._current_position = start
+    if target == MIN_POSITION:
+        await cover.async_close_cover()
+    else:
+        await cover.async_open_cover()
+    await fake_clock.advance(2.0)
+    cover._wevolor.stop_blinds.side_effect = HomeAssistantError("boom")
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_stop_cover()
+
+    assert cover._movement_direction is None
+    assert cover.current_cover_position == endpoint
+    assert not cover._is_anchored_at(endpoint)
+    # The cancelled completion must not fire later.
+    await fake_clock.advance(20.0)
+    assert cover.current_cover_position == endpoint
+
+
+async def test_failed_stop_while_idle_keeps_position(cover, fake_clock) -> None:
+    """A failed stop with no tracked move leaves the estimate alone."""
+    cover._current_position = 40
+    cover._wevolor.stop_blinds.side_effect = HomeAssistantError("boom")
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_stop_cover()
+
+    assert cover.current_cover_position == 40
+
+
 async def test_failed_timed_stop_is_logged_not_raised(
     cover, fake_clock, caplog
 ) -> None:
@@ -642,6 +680,44 @@ async def test_restore_clamps_position(hass) -> None:
     await cover.async_added_to_hass()
 
     assert cover.current_cover_position == MAX_POSITION
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"),
+    [("opening", MAX_POSITION), ("closing", MIN_POSITION)],
+)
+async def test_restore_mid_move_assumes_endpoint(hass, direction, expected) -> None:
+    """A restart mid-move restores the endpoint in the direction of travel."""
+    cover = _create_cover(hass)
+    cover.async_get_last_state = AsyncMock(
+        return_value=SimpleNamespace(
+            attributes={
+                "current_position": 37,
+                "target_position": 50,
+                "movement_direction": direction,
+            }
+        )
+    )
+
+    await cover.async_added_to_hass()
+
+    assert cover.current_cover_position == expected
+    assert cover._movement_direction is None
+    assert not cover._is_anchored_at(expected)
+
+
+async def test_restore_ignores_unknown_direction(hass) -> None:
+    """An unexpected movement_direction value falls back to current_position."""
+    cover = _create_cover(hass)
+    cover.async_get_last_state = AsyncMock(
+        return_value=SimpleNamespace(
+            attributes={"current_position": 37, "movement_direction": "sideways"}
+        )
+    )
+
+    await cover.async_added_to_hass()
+
+    assert cover.current_cover_position == 37
 
 
 async def test_restore_skipped_with_experimental_off(hass) -> None:

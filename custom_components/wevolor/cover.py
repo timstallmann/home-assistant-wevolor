@@ -171,6 +171,22 @@ class WevolorShade(CoverEntity, RestoreEntity):
         if last_state is None:
             return
 
+        # Restored positions are never anchored: the first command after a
+        # restart always reaches the hub.
+        direction = last_state.attributes.get("movement_direction")
+        if direction in ("opening", "closing"):
+            # HA stopped/reloaded mid-move: the completion timer died with it
+            # and no timed stop was sent, so the blind ran on to its endpoint.
+            _LOGGER.debug(
+                "Wevolor cover %s was %s at shutdown; assuming it reached the end",
+                self.entity_id,
+                direction,
+            )
+            self._current_position = (
+                MAX_POSITION if direction == "opening" else MIN_POSITION
+            )
+            return
+
         # HA's own cover state attribute (ATTR_CURRENT_POSITION).
         raw_position = last_state.attributes.get(ATTR_CURRENT_POSITION)
         if raw_position is None:
@@ -186,8 +202,6 @@ class WevolorShade(CoverEntity, RestoreEntity):
                 self.entity_id,
             )
             return
-        # Restored positions are never anchored: the first command after a
-        # restart always reaches the hub.
         self._current_position = self._clamp_position(restored_position)
 
     async def async_will_remove_from_hass(self) -> None:
@@ -201,8 +215,15 @@ class WevolorShade(CoverEntity, RestoreEntity):
         await super().async_will_remove_from_hass()
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
-        """Stop motion."""
+        """Stop motion.
+
+        If the stop fails (after the client's retry) while a move was being
+        tracked, the motor most likely keeps going: the estimate snaps to the
+        endpoint in the direction of travel (un-anchored) before re-raising.
+        """
         self._move_seq += 1
+        seq = self._move_seq
+        direction = self._movement_direction
         # A position derived from a stop is only an estimate: un-anchor it.
         self._clear_anchor()
         _LOGGER.debug(
@@ -215,7 +236,15 @@ class WevolorShade(CoverEntity, RestoreEntity):
         self._sync_current_position()
         self._clear_motion_state()
         self.async_write_ha_state()
-        await self._wevolor.stop_blinds(self._channels)
+        try:
+            await self._wevolor.stop_blinds(self._channels)
+        except HomeAssistantError:
+            if direction is not None and seq == self._move_seq:
+                self._current_position = (
+                    MAX_POSITION if direction == "opening" else MIN_POSITION
+                )
+                self.async_write_ha_state()
+            raise
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover. Always sends the command."""

@@ -266,6 +266,9 @@ async def test_reload_during_timed_move_cancels_completion(hass, fake_clock) -> 
         await hass.async_block_till_done()
     reloaded = hass.states.get("cover.wevolor_all_blinds")
     assert reloaded is not None
+    # No stop was sent, so the blind is assumed to have closed all the way.
+    assert reloaded.attributes["current_position"] == 0
+    assert "movement_direction" not in reloaded.attributes
 
     await fake_clock.advance(20.0)
     hub.stop_blinds.assert_not_awaited()

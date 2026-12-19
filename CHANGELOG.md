@@ -28,7 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `cover.set_cover_position` and reports an estimated position, an
     opening/closing state and the `target_position` and `movement_direction`
     attributes while moving. Partial moves send Open or Close and then a timed
-    Stop. The estimated position is restored after a Home Assistant restart.
+    Stop. The estimated position is restored after a Home Assistant restart;
+    a blind that was moving at that moment (no Stop could be sent) is assumed
+    to have reached the end point in its direction of travel.
   - **Full travel time in seconds**: required once experimental positioning is
     on. Turning experimental positioning off keeps the stored value.
   - **Treat favorite position as closed**: closing sends the Favorite command
@@ -57,7 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delays the queue by at most 10 seconds per command (previously a single
   call could hang for minutes).
 - **Stop is retried once.** If a Stop command fails, it is sent once more
-  after 0.25 seconds before an error is raised.
+  after 0.25 seconds before an error is raised. With experimental positioning,
+  if both attempts fail during a move, the estimated position jumps to the end
+  point in the direction of travel (the blind most likely kept going).
 - With "Treat favorite position as closed" on, the Favorite button entity is
   removed (Close does the same thing). It returns, with the same entity ID,
   when the option is turned off, but customizations made to it in the entity
@@ -71,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hub failures were silently ignored, so automations "succeeded" while the
   blinds didn't move.
 - An unresponsive hub could leave a service call hanging for minutes.
+- Adding a group no longer waits up to 5 minutes for an unresponsive hub: the
+  connection check uses the same 10 second timeout (and hub queue) as
+  commands, and an unexpected status reply is reported as "cannot connect".
 - Removed stray compiled Python files (`__pycache__`) from the package.
 
 ### Upgrade notes
@@ -86,8 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   step if that is not wanted.
 - Commands to the same hub are serialized with a 10 second timeout per
   command. A scene that moves several groups on one hub sends them one after
-  another; if the hub is offline, each queued command can take up to
-  10 seconds (Stop up to about 20 seconds, because of the retry) to fail.
+  another. If the hub is offline, each command takes up to 10 seconds (Stop up
+  to about 20 seconds, because of the retry) to fail, and queued commands wait
+  for those ahead of them, so the Nth command in the queue may take about
+  N × 10 seconds to fail.
 
 ## [1.1.2] and earlier
 
