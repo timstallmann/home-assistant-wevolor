@@ -150,7 +150,7 @@ async def test_failed_command_clears_motion_state(cover, fake_clock) -> None:
         await cover.async_set_cover_position(position=50)
 
     assert not cover.is_closing
-    assert cover._scheduled_completion_task is None
+    assert cover._completion_unsub is None
     await fake_clock.advance(10.0)
     cover._wevolor.stop_blinds.assert_not_awaited()
     assert cover.current_cover_position == MAX_POSITION
@@ -205,7 +205,7 @@ async def test_failed_open_raises_and_keeps_position(cover, fake_clock) -> None:
         await cover.async_open_cover()
 
     assert not cover.is_opening
-    assert cover._scheduled_completion_task is None
+    assert cover._completion_unsub is None
     assert cover.current_cover_position == 30
     # Not recorded as a full open: the next open must send again.
     cover._wevolor.open_blinds.side_effect = None
@@ -221,7 +221,7 @@ async def test_failed_close_raises_and_clears_motion(cover, fake_clock) -> None:
         await cover.async_close_cover()
 
     assert not cover.is_closing
-    assert cover._scheduled_completion_task is None
+    assert cover._completion_unsub is None
     assert cover.current_cover_position == MAX_POSITION
     cast(Mock, cover.async_write_ha_state).assert_called()
 

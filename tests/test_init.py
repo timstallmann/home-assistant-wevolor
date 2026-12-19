@@ -204,3 +204,65 @@ async def test_favorite_button_press_unanchors_cover(hass, fake_clock) -> None:
         blocking=True,
     )
     assert hub.open_blinds.await_count == 2
+
+
+async def _setup_experimental(hass, hub):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=_COMMON_DATA,
+        options={
+            OPTION_EXPERIMENTAL_POSITIONING: True,
+            OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
+        },
+    )
+    entry.add_to_hass(hass)
+    with patch("custom_components.wevolor.wevolor_client.Wevolor", return_value=hub):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+async def test_unload_during_timed_move_cancels_completion(hass, fake_clock) -> None:
+    """Unloading mid-move: no timed stop is sent and no state written after."""
+    hub = AsyncMock()
+    entry = await _setup_experimental(hass, hub)
+    await hass.services.async_call(
+        "cover",
+        "set_cover_position",
+        {"entity_id": "cover.wevolor_all_blinds", "position": 50},
+        blocking=True,
+    )
+    await fake_clock.advance(1.0)
+    assert hass.states.get("cover.wevolor_all_blinds").state == "closing"
+
+    # Doesn't wait for the move (would hang/sleep with a task-based timer).
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    unloaded = hass.states.get("cover.wevolor_all_blinds")
+
+    await fake_clock.advance(20.0)
+    hub.stop_blinds.assert_not_awaited()
+    assert hass.states.get("cover.wevolor_all_blinds") is unloaded
+
+
+async def test_reload_during_timed_move_cancels_completion(hass, fake_clock) -> None:
+    """Reloading mid-move: the old entity's timer doesn't fire a stop."""
+    hub = AsyncMock()
+    entry = await _setup_experimental(hass, hub)
+    await hass.services.async_call(
+        "cover",
+        "set_cover_position",
+        {"entity_id": "cover.wevolor_all_blinds", "position": 50},
+        blocking=True,
+    )
+    await fake_clock.advance(1.0)
+
+    with patch("custom_components.wevolor.wevolor_client.Wevolor", return_value=hub):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    reloaded = hass.states.get("cover.wevolor_all_blinds")
+    assert reloaded is not None
+
+    await fake_clock.advance(20.0)
+    hub.stop_blinds.assert_not_awaited()
+    assert hass.states.get("cover.wevolor_all_blinds") is reloaded

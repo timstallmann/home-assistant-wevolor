@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+from datetime import datetime
 import logging
 import time
 from typing import Literal
@@ -14,8 +14,9 @@ from homeassistant.components.cover import (
     CoverEntityFeature,
 )
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import WevolorRuntimeData
@@ -114,7 +115,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
         self._movement_direction: MovementDirection | None = None
         self._movement_started_monotonic: float | None = None
         self._movement_start_position: int | None = None
-        self._scheduled_completion_task: asyncio.Task[None] | None = None
+        self._completion_unsub: CALLBACK_TYPE | None = None
         # Position confirmed by a successfully sent command and when (monotonic).
         self._anchor_position: int | None = None
         self._anchor_monotonic: float | None = None
@@ -149,6 +150,11 @@ class WevolorShade(CoverEntity, RestoreEntity):
                 MIN_POSITION,
                 min(MAX_POSITION, round(float(restored_position))),
             )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel the completion timer on unload/removal (no stop is sent)."""
+        self._clear_motion_state()
+        await super().async_will_remove_from_hass()
 
     async def async_stop_cover(self, **kwargs):
         """Stop motion."""
@@ -448,12 +454,12 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
     def _cancel_scheduled_stop(self) -> None:
         """Cancel a scheduled stop callback if one exists."""
-        if self._scheduled_completion_task is not None:
+        if self._completion_unsub is not None:
             _LOGGER.debug(
                 "Cancelling scheduled completion for Wevolor cover %s", self.entity_id
             )
-            self._scheduled_completion_task.cancel()
-            self._scheduled_completion_task = None
+            self._completion_unsub()
+            self._completion_unsub = None
 
     @property
     def _supports_positioning(self) -> bool:
@@ -477,7 +483,12 @@ class WevolorShade(CoverEntity, RestoreEntity):
         *,
         send_stop: bool,
     ) -> None:
-        """Schedule completion handling for the current timed movement."""
+        """Schedule completion handling for the current timed movement.
+
+        Uses a loop timer (``async_call_later``) rather than a sleeping task,
+        so ``async_block_till_done`` and shutdown never wait for a move, and
+        removal can cancel it synchronously.
+        """
         self._cancel_scheduled_stop()
         _LOGGER.debug(
             "Scheduling completion for Wevolor cover %s in %.3fs; target=%s send_stop=%s",
@@ -486,60 +497,24 @@ class WevolorShade(CoverEntity, RestoreEntity):
             target_position,
             send_stop,
         )
-        self._scheduled_completion_task = self.hass.async_create_task(
-            self._async_wait_and_complete(
-                duration_seconds,
-                target_position,
-                send_stop=send_stop,
-            )
+
+        @callback
+        def _completion_due(_now: datetime) -> None:
+            self._completion_unsub = None
+            self._complete_motion(target_position, send_stop=send_stop)
+
+        self._completion_unsub = async_call_later(
+            self.hass, max(0.0, duration_seconds), _completion_due
         )
 
-    async def _async_wait_and_complete(
-        self,
-        duration_seconds: float,
-        target_position: int | None,
-        *,
-        send_stop: bool,
-    ) -> None:
-        """Wait for the travel duration, then complete the movement."""
-        try:
-            _LOGGER.debug(
-                "Waiting %.3fs before completion for Wevolor cover %s; target=%s send_stop=%s",
-                duration_seconds,
-                self.entity_id,
-                target_position,
-                send_stop,
-            )
-            await asyncio.sleep(max(0.0, duration_seconds))
-            _LOGGER.debug(
-                "Scheduled completion woke for Wevolor cover %s; target=%s send_stop=%s",
-                self.entity_id,
-                target_position,
-                send_stop,
-            )
-            await self._async_handle_scheduled_completion(
-                target_position,
-                send_stop=send_stop,
-            )
-        except asyncio.CancelledError:
-            _LOGGER.debug(
-                "Scheduled completion cancelled for Wevolor cover %s", self.entity_id
-            )
-            return
-        except HomeAssistantError as err:
-            # Background task: nobody awaits it, so log instead of raising.
-            _LOGGER.error(
-                "Timed stop failed for Wevolor cover %s: %s", self.entity_id, err
-            )
-
-    async def _async_handle_scheduled_completion(
+    @callback
+    def _complete_motion(
         self,
         target_position: int | None,
         *,
         send_stop: bool,
     ) -> None:
-        """Handle an internally scheduled movement completion."""
-        self._scheduled_completion_task = None
+        """Finish a timed move: snap to the target, then stop if partial."""
         _LOGGER.debug(
             "Handling scheduled completion for Wevolor cover %s; current=%s target=%s send_stop=%s",
             self.entity_id,
@@ -552,9 +527,26 @@ class WevolorShade(CoverEntity, RestoreEntity):
             self._current_position = target_position
         self._clear_motion_state()
         self.async_write_ha_state()
-        if send_stop:
-            _LOGGER.debug("Issuing timed stop for Wevolor cover %s", self.entity_id)
+        if not send_stop:
+            # Full open/close: the motor stops at the endpoint by itself.
+            self._set_anchor()
+            return
+        self.hass.async_create_background_task(
+            self._async_send_timed_stop(),
+            name=f"wevolor timed stop {self.entity_id}",
+        )
+
+    async def _async_send_timed_stop(self) -> None:
+        """Send the stop that ends a partial move (background, not awaited)."""
+        _LOGGER.debug("Issuing timed stop for Wevolor cover %s", self.entity_id)
+        try:
             await self._wevolor.stop_blinds(self._channels)
+        except HomeAssistantError as err:
+            # Nobody awaits this task, so log instead of raising.
+            _LOGGER.error(
+                "Timed stop failed for Wevolor cover %s: %s", self.entity_id, err
+            )
+            return
         self._set_anchor()
 
     def _set_anchor(self) -> None:
