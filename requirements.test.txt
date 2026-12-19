@@ -1,10 +1,10 @@
 # From manifest
 pywevolor==0.0.2
 
-# Strictly for tests
-coverage>=7.2.1
-pytest>=7.2.2
-pytest-asyncio>=0.20.3
-pytest-cov>=3.0.0
-pytest-homeassistant-custom-component>=0.13.201
+# Test harness. pytest-homeassistant-custom-component pins Home Assistant
+# itself plus pytest, pytest-asyncio, pytest-cov, freezegun, etc., so don't
+# list those separately. 0.13.316 == Home Assistant 2026.2.3 (Python >= 3.13).
+pytest-homeassistant-custom-component==0.13.316
+
+# Developer tooling (not needed in CI)
 pre-commit
