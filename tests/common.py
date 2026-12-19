@@ -16,6 +16,17 @@ class DummyCover:
         self.current_cover_position: int | None = 0
         self.is_opening = False
         self.is_closing = False
+        # Whether a reached position counts as confirmed (stop accepted).
+        self.settled = True
+
+    def is_settled_at(self, position: int) -> bool:
+        """Return whether the stub is idle and confirmed at *position*."""
+        return (
+            self.settled
+            and not self.is_opening
+            and not self.is_closing
+            and self.current_cover_position == position
+        )
 
     def set_calibration_travel_time(self, travel_time):
         """Store the active calibration travel time."""

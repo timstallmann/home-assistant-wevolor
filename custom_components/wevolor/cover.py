@@ -665,6 +665,16 @@ class WevolorShade(CoverEntity, RestoreEntity):
             and time.monotonic() - self._anchor_monotonic < ANCHOR_TTL_SECS
         )
 
+    def is_settled_at(self, position: int) -> bool:
+        """Return whether a sent command is confirmed to have left it at *position*.
+
+        True once a full open/close has run its travel time, or a partial
+        move's timed stop was accepted by the hub. While that stop is still
+        queued/in flight (or after it failed) this is False. Used by guided
+        calibration before asking the user to observe the blind.
+        """
+        return self._movement_direction is None and self._is_anchored_at(position)
+
     @callback
     def async_favorite_sent(self) -> None:
         """Handle a Favorite command sent outside this entity (Favorite button).

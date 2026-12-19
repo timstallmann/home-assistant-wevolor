@@ -93,11 +93,11 @@ When experimental positioning is on and a travel time is set, three entities app
 Steps:
 
 1. Press **Start calibration**. The blind fully opens; the integration waits the travel time plus one second.
-2. It then moves the blind to 50 % using the current travel time, and waits again.
+2. It then moves the blind to 50 % using the current travel time, and waits again, until the hub has accepted the Stop at 50 % (up to 30 more seconds if other commands are queued on the hub).
 3. The status changes to *Awaiting observation*. Look at the blind and enter in **Observed percent open** how open it is (0 = closed, 100 = fully open; with "Treat favorite position as closed", 0 = the favorite position).
 4. If you entered 45 to 55, the status becomes *Complete* and the refined travel time is saved to the options. Otherwise the status is *Adjusting*: the travel time is corrected (travel time × 50 / (100 − observed)) and a new run starts automatically from step 1.
 
-Statuses: *Idle*, *Starting*, *Opening to anchor*, *Moving to target*, *Awaiting observation*, *Adjusting*, *Complete*, *Invalid observation* (you entered 100; enter a lower value), *Interrupted* (the cover was stopped or moved by another command during a run, so it isn't where calibration expects), *Missing cover* and *Error* (the hub didn't accept a command).
+Statuses: *Idle*, *Starting*, *Opening to anchor*, *Moving to target*, *Awaiting observation*, *Adjusting*, *Complete*, *Invalid observation* (you entered 100; enter a lower value), *Interrupted* (the cover was stopped or moved by another command during a run, so it isn't where calibration expects, or the Stop at 50 % failed or wasn't accepted within 30 seconds), *Missing cover* and *Error* (the hub didn't accept a command).
 
 There is no cancel button. To abandon a calibration, reload the integration entry (or restart Home Assistant): the status returns to *Idle* and the configured travel time is unchanged. A move already in progress is not stopped.
 

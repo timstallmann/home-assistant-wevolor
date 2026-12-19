@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.wevolor import wevolor_client
 from custom_components.wevolor.const import (
     CONFIG_CHANNEL_1,
     CONFIG_CHANNEL_2,
@@ -295,3 +297,45 @@ async def test_calibration_entities_are_not_polled(hass: HomeAssistant) -> None:
     ]
     assert len(entities) == 3
     assert not any(entity.should_poll for entity in entities)
+
+
+async def test_calibration_waits_for_queued_timed_stop(hass, fake_clock) -> None:
+    """With the real cover, observation waits until the hub accepted the stop."""
+    hub = AsyncMock()
+    release = asyncio.Event()
+
+    async def _slow_stop(channels: list[int]) -> bool:
+        await release.wait()
+        return True
+
+    hub.stop_blinds.side_effect = _slow_stop
+    await _setup(hass, hub)
+
+    await _press_start(hass)
+    await fake_clock.advance(11.0)  # anchor open + settle
+    await fake_clock.advance(8.0)  # half travel + settle, stop still pending
+    hub.stop_blinds.assert_awaited_once()
+    assert hass.states.get(STATUS).state == "moving_to_target"
+    assert hass.states.get(OBSERVED).state == "unavailable"
+
+    release.set()
+    await fake_clock.advance(1.0)
+    assert hass.states.get(STATUS).state == "awaiting_observation"
+
+
+async def test_calibration_failed_timed_stop_interrupts(
+    hass, fake_clock, monkeypatch
+) -> None:
+    """A failed timed stop (estimate snaps to closed) interrupts calibration."""
+    monkeypatch.setattr(wevolor_client, "STOP_RETRY_DELAY_SECS", 0)
+    hub = AsyncMock()
+    hub.stop_blinds.return_value = False  # non-200 on both attempts
+    await _setup(hass, hub)
+
+    await _press_start(hass)
+    await fake_clock.advance(11.0)
+    await fake_clock.advance(6.0)
+
+    assert hub.stop_blinds.await_count == 2
+    assert hass.states.get(STATUS).state == "interrupted"
+    assert hass.states.get(COVER).attributes["current_position"] == 0

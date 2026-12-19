@@ -12,6 +12,8 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
     CALIBRATION_SETTLE_SECONDS,
+    CALIBRATION_STOP_POLL_SECS,
+    CALIBRATION_STOP_WAIT_SECS,
     CALIBRATION_TARGET_POSITION,
     CALIBRATION_TOLERANCE,
     OPTION_EXPERIMENTAL_POSITIONING,
@@ -55,6 +57,9 @@ class CalibrationCover(Protocol):
     @property
     def is_closing(self) -> bool | None:
         """Return whether the cover is closing."""
+
+    def is_settled_at(self, position: int) -> bool:
+        """Return whether the cover is confirmed idle at *position*."""
 
     def set_calibration_travel_time(self, travel_time: float | None) -> None:
         """Override the travel time while calibrating."""
@@ -257,13 +262,13 @@ class WevolorCalibrationCoordinator:
             cover.set_calibration_travel_time(self.working_travel_time)
             await cover.async_open_cover()
             await asyncio.sleep(travel_time + CALIBRATION_SETTLE_SECONDS)
-            self._check_reached(cover, FULLY_OPEN)
+            await self._async_wait_settled(cover, FULLY_OPEN)
 
             self.last_status = "moving_to_target"
             self.async_notify_listeners()
             await cover.async_set_cover_position(position=self.target_position)
             await asyncio.sleep(travel_time / 2 + CALIBRATION_SETTLE_SECONDS)
-            self._check_reached(cover, self.target_position)
+            await self._async_wait_settled(cover, self.target_position)
         except asyncio.CancelledError:
             _LOGGER.debug("Cancelled Wevolor calibration trial %s", self.trial_count)
             raise
@@ -290,13 +295,35 @@ class WevolorCalibrationCoordinator:
             self.async_notify_listeners()
 
     @staticmethod
-    def _check_reached(cover: CalibrationCover, position: int) -> None:
-        """Raise if the cover isn't idle at *position* (stopped/moved by someone)."""
-        if cover.is_opening or cover.is_closing:
-            raise CalibrationInterrupted(f"cover still moving, expected {position} %")
-        current = cover.current_cover_position
-        if current != position:
-            raise CalibrationInterrupted(f"cover at {current} %, expected {position} %")
+    async def _async_wait_settled(cover: CalibrationCover, position: int) -> None:
+        """Wait until the cover is confirmed idle at *position*, else raise.
+
+        The cover's estimate reaches the target when its timer fires, but a
+        partial move only really ends once the timed stop has been accepted by
+        the hub, which can be delayed by other commands queued on the same
+        hub. Wait (bounded) for that confirmation, so the user is never asked
+        to observe a blind that may still be moving. Raise immediately if the
+        cover is moving or somewhere else (stopped/moved by someone, or the
+        stop failed and the estimate snapped to an endpoint).
+        """
+        waited = 0.0
+        while not cover.is_settled_at(position):
+            if cover.is_opening or cover.is_closing:
+                raise CalibrationInterrupted(
+                    f"cover still moving, expected {position} %"
+                )
+            current = cover.current_cover_position
+            if current != position:
+                raise CalibrationInterrupted(
+                    f"cover at {current} %, expected {position} %"
+                )
+            if waited >= CALIBRATION_STOP_WAIT_SECS:
+                raise CalibrationInterrupted(
+                    f"stop at {position} % not confirmed after "
+                    f"{CALIBRATION_STOP_WAIT_SECS:.0f}s"
+                )
+            await asyncio.sleep(CALIBRATION_STOP_POLL_SECS)
+            waited += CALIBRATION_STOP_POLL_SECS
 
     def _abort(self, cover: CalibrationCover, status: CalibrationStatus) -> None:
         """End calibration with *status*, restoring the configured travel time."""

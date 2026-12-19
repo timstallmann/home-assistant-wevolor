@@ -11,6 +11,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.wevolor import WevolorRuntimeData
 from custom_components.wevolor.calibration import WevolorCalibrationCoordinator
 from custom_components.wevolor.const import (
+    CALIBRATION_STOP_WAIT_SECS,
     DOMAIN,
     OPTION_EXPERIMENTAL_POSITIONING,
     OPTION_FULL_TRAVEL_TIME_SECS,
@@ -192,6 +193,45 @@ async def test_calibration_interrupted_target_move(hass, fake_clock) -> None:
     await fake_clock.advance(6.0)
 
     assert coordinator.last_status == "interrupted"
+    assert coordinator.awaiting_observation is False
+
+
+async def test_calibration_waits_for_stop_confirmation(hass, fake_clock) -> None:
+    """The observation is only requested once the timed stop is confirmed."""
+    cover = DummyCover()
+    coordinator = _coordinator(hass, cover)
+
+    await coordinator.async_start()
+    await fake_clock.advance(11.0)
+    assert coordinator.last_status == "moving_to_target"
+    # At the target, but the stop is still queued on the hub.
+    cover.settled = False
+    await fake_clock.advance(6.0)
+    assert coordinator.last_status == "moving_to_target"
+    assert coordinator.awaiting_observation is False
+
+    await fake_clock.advance(10.0)
+    assert coordinator.last_status == "moving_to_target"
+    cover.settled = True
+    await fake_clock.advance(0.5)
+    assert coordinator.last_status == "awaiting_observation"
+    assert coordinator.awaiting_observation is True
+
+
+async def test_calibration_unconfirmed_stop_interrupts(hass, fake_clock) -> None:
+    """A stop that is never confirmed ends calibration as interrupted."""
+    cover = DummyCover()
+    coordinator = _coordinator(hass, cover)
+
+    await coordinator.async_start()
+    await fake_clock.advance(11.0)
+    cover.settled = False
+    await fake_clock.advance(6.0 + CALIBRATION_STOP_WAIT_SECS - 1.0)
+    assert coordinator.last_status == "moving_to_target"
+    await fake_clock.advance(2.0)
+
+    assert coordinator.last_status == "interrupted"
+    assert coordinator.active is False
     assert coordinator.awaiting_observation is False
 
 

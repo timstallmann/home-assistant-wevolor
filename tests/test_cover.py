@@ -285,6 +285,26 @@ async def test_failed_stop_while_idle_keeps_position(cover, fake_clock) -> None:
     assert cover.current_cover_position == 40
 
 
+async def test_is_settled_at_waits_for_timed_stop(cover, fake_clock) -> None:
+    """is_settled_at is only True once the timed stop was accepted."""
+    release = asyncio.Event()
+
+    async def _slow_stop(channels: list[int]) -> None:
+        await release.wait()
+
+    await cover.async_set_cover_position(position=50)
+    assert not cover.is_settled_at(50)
+    cast(AsyncMock, cover._wevolor.stop_blinds).side_effect = _slow_stop
+    await fake_clock.advance(5.0)
+    assert cover.current_cover_position == 50
+    assert not cover.is_settled_at(50)
+
+    release.set()
+    await fake_clock.settle()
+    assert cover.is_settled_at(50)
+    assert not cover.is_settled_at(49)
+
+
 async def test_failed_timed_stop_is_logged_not_raised(
     cover, fake_clock, caplog
 ) -> None:
