@@ -1,23 +1,84 @@
 {
-    "config": {
-        "error": {
-            "cannot_connect": "Failed to connect",
-            "unknown": "Unexpected error"
-        },
-        "step": {
-            "user": {
-                "data": {
-                    "channel_1": "Include channel #1 in this group?",
-                    "channel_2": "Include channel #2 in this group?",
-                    "channel_3": "Include channel #3 in this group?",
-                    "channel_4": "Include channel #4 in this group?",
-                    "channel_5": "Include channel #5 in this group?",
-                    "channel_6": "Include channel #6 in this group?",
-                    "host": "IP address of Wevolor device on local network",
-                    "name": "Name for this Wevolor group",
-                    "support_tilt": "Do the devices controlled by this Wevolor support tilting?"
-                }
-            }
+  "config": {
+    "step": {
+      "user": {
+        "data": {
+          "host": "IP address of Wevolor device on local network",
+          "support_tilt": "Do the devices controlled by this Wevolor support tilting?",
+          "name": "Name for this Wevolor group",
+          "channel_1": "Include channel #1 in this group?",
+          "channel_2": "Include channel #2 in this group?",
+          "channel_3": "Include channel #3 in this group?",
+          "channel_4": "Include channel #4 in this group?",
+          "channel_5": "Include channel #5 in this group?",
+          "channel_6": "Include channel #6 in this group?"
         }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect",
+      "unknown": "Unexpected error"
+    },
+    "abort": {
+      "already_configured": "A Wevolor group with this name is already configured"
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "description": "Experimental positioning estimates the blind position from timed open/close/stop commands. Fully close the blind, time how long a full open takes, enable the option and enter that time in seconds. The Start calibration button can then refine it: it opens the blind fully, moves it to 50 % and asks you (via Observed percent open) how open it actually is.",
+        "data": {
+          "experimental_positioning": "Enable experimental timed positioning",
+          "full_travel_time_secs": "Full travel time in seconds",
+          "treat_favorite_as_closed": "Treat favorite position as closed"
+        },
+        "data_description": {
+          "experimental_positioning": "Turning this off keeps the stored travel time for later.",
+          "full_travel_time_secs": "Time for a full open from closed. With \"Treat favorite position as closed\" on, use the time from the favorite position to fully open.",
+          "treat_favorite_as_closed": "When enabled, the close action sends the favorite-position command instead of the normal close command, and the favorite position is reported as 0 % (closed). The favorite-position button entity is removed."
+        }
+      }
+    },
+    "error": {
+      "travel_time_required": "Enter the full travel time to enable experimental positioning."
+    }
+  },
+  "entity": {
+    "button": {
+      "start_calibration": {
+        "name": "Start calibration"
+      }
+    },
+    "number": {
+      "observed_percent_open": {
+        "name": "Observed percent open"
+      }
+    },
+    "sensor": {
+      "calibration_status": {
+        "name": "Calibration status",
+        "state": {
+          "idle": "Idle",
+          "starting": "Starting",
+          "opening_to_anchor": "Opening to anchor",
+          "moving_to_target": "Moving to target",
+          "awaiting_observation": "Awaiting observation",
+          "adjusting": "Adjusting",
+          "complete": "Complete",
+          "invalid_observation": "Invalid observation",
+          "interrupted": "Interrupted",
+          "missing_cover": "Missing cover",
+          "error": "Error"
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "command_failed": {
+      "message": "Wevolor hub {host} did not accept the \"{action}\" command for channel(s) {channels}."
+    },
+    "command_timeout": {
+      "message": "Wevolor hub {host} did not respond to the \"{action}\" command for channel(s) {channels} in time."
+    }
+  }
 }

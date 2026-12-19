@@ -1,0 +1,6 @@
+# Test against the minimum supported Home Assistant (hacs.json "homeassistant").
+# 0.13.190 == Home Assistant 2024.12.0 (Python 3.12). josepy 2.x removed APIs
+# that this HA version's acme dependency still imports, hence the pin.
+pywevolor==0.0.2
+pytest-homeassistant-custom-component==0.13.190
+josepy<2
