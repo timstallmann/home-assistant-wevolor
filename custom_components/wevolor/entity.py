@@ -48,6 +48,8 @@ class WevolorCalibrationEntity(Entity):
     """Base for the calibration entities: naming, device and state updates."""
 
     _attr_has_entity_name = True
+    # Push-updated via the calibration coordinator's listeners.
+    _attr_should_poll = False
 
     def __init__(
         self,

@@ -280,3 +280,18 @@ async def test_migrates_pre_release_identifiers(hass) -> None:
     assert status is not None
     assert status.unique_id == f"{entry.entry_id}_calibration_status"
     assert registry.async_get(f"{STATUS}_2") is None
+
+
+async def test_calibration_entities_are_not_polled(hass: HomeAssistant) -> None:
+    """Calibration entities are push-updated by the coordinator."""
+    entry = await _setup(hass, AsyncMock())
+    platforms = {"button", "number", "sensor"}
+    entities = [
+        entity
+        for platform in hass.data["entity_components"].values()
+        if platform.domain in platforms
+        for entity in platform.entities
+        if entity.unique_id and entity.unique_id.startswith(entry.entry_id)
+    ]
+    assert len(entities) == 3
+    assert not any(entity.should_poll for entity in entities)
