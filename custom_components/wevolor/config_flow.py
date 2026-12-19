@@ -8,9 +8,13 @@ from typing import Any
 from pywevolor import Wevolor
 import voluptuous as vol
 
-from homeassistant import config_entries
-from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
@@ -60,28 +64,29 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     return status
 
 
-class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore
+class WevolorConfigFlow(ConfigFlow, domain=DOMAIN):  # type: ignore[call-arg]
     """Handle a config flow for Wevolor Control for Levolor Motorized Blinds."""
 
     VERSION = 1
 
     @staticmethod
+    @callback
     def async_get_options_flow(
-        config_entry: config_entries.ConfigEntry,
+        config_entry: ConfigEntry,
     ) -> WevolorOptionsFlowHandler:
         """Return the options flow handler."""
-        return WevolorOptionsFlowHandler(config_entry)
+        return WevolorOptionsFlowHandler()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Handle the initial step."""
         if user_input is None:
             return self.async_show_form(
                 step_id="user", data_schema=STEP_USER_DATA_SCHEMA
             )
 
-        errors = {}
+        errors: dict[str, str] = {}
 
         try:
             info = await validate_input(self.hass, user_input)
@@ -104,73 +109,66 @@ class CannotConnect(HomeAssistantError):
     """Error to indicate we cannot connect."""
 
 
-class WevolorOptionsFlowHandler(config_entries.OptionsFlow):
-    """Handle options for the Wevolor integration."""
+class WevolorOptionsFlowHandler(OptionsFlow):
+    """Handle options for the Wevolor integration.
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
+    The travel-time field is shown once experimental positioning is enabled
+    (on submit, if it was just switched on). Turning experimental positioning
+    off keeps the stored travel time for next time.
+    """
+
+    def __init__(self) -> None:
         """Initialize the options flow."""
-        self._config_entry = config_entry
+        self._show_travel_time: bool | None = None
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Manage the integration options."""
-        if user_input is not None:
-            if (
-                user_input.get(OPTION_EXPERIMENTAL_POSITIONING)
-                and OPTION_FULL_TRAVEL_TIME_SECS not in user_input
-            ):
-                return self.async_show_form(
-                    step_id="init",
-                    data_schema=self._build_options_schema(
-                        experimental_positioning=True,
-                    ),
+        options = self.config_entry.options
+        if self._show_travel_time is None:
+            self._show_travel_time = bool(
+                options.get(
+                    OPTION_EXPERIMENTAL_POSITIONING, DEFAULT_EXPERIMENTAL_POSITIONING
                 )
-            return self.async_create_entry(title="", data=user_input)
+            )
+        errors: dict[str, str] = {}
+        suggested: dict[str, Any] = dict(options)
+
+        if user_input is not None:
+            experimental = bool(user_input.get(OPTION_EXPERIMENTAL_POSITIONING))
+            if not experimental or user_input.get(OPTION_FULL_TRAVEL_TIME_SECS):
+                # Merge so values not on the form (e.g. the travel time while
+                # experimental is off) are kept.
+                return self.async_create_entry(data={**options, **user_input})
+            if self._show_travel_time:
+                errors[OPTION_FULL_TRAVEL_TIME_SECS] = "travel_time_required"
+            # Experimental just switched on: ask for the travel time.
+            self._show_travel_time = True
+            suggested.update(user_input)
 
         return self.async_show_form(
             step_id="init",
-            data_schema=self._build_options_schema(),
+            data_schema=self.add_suggested_values_to_schema(
+                self._build_options_schema(), suggested
+            ),
+            errors=errors,
         )
 
-    def _build_options_schema(
-        self,
-        experimental_positioning: bool | None = None,
-    ) -> vol.Schema:
-        """Build the options schema."""
-        if experimental_positioning is None:
-            experimental_positioning = self._config_entry.options.get(
-                OPTION_EXPERIMENTAL_POSITIONING,
-                DEFAULT_EXPERIMENTAL_POSITIONING,
-            )
-
-        treat_favorite_as_closed = self._config_entry.options.get(
-            OPTION_TREAT_FAVORITE_AS_CLOSED,
-            DEFAULT_TREAT_FAVORITE_AS_CLOSED,
-        )
-
-        schema: dict[vol.Marker, object] = {
+    def _build_options_schema(self) -> vol.Schema:
+        """Build the options schema (values come from suggested values)."""
+        schema: dict[vol.Marker, Any] = {
             vol.Required(
                 OPTION_EXPERIMENTAL_POSITIONING,
-                default=experimental_positioning,
+                default=DEFAULT_EXPERIMENTAL_POSITIONING,
             ): bool,
             vol.Required(
                 OPTION_TREAT_FAVORITE_AS_CLOSED,
-                default=treat_favorite_as_closed,
+                default=DEFAULT_TREAT_FAVORITE_AS_CLOSED,
             ): bool,
         }
-
-        if experimental_positioning:
-            schema[
-                vol.Required(
-                    OPTION_FULL_TRAVEL_TIME_SECS,
-                    default=self._config_entry.options.get(
-                        OPTION_FULL_TRAVEL_TIME_SECS,
-                    ),
-                )
-            ] = vol.All(vol.Coerce(float), vol.Range(min=0.1))
-
-        return self.add_suggested_values_to_schema(
-            vol.Schema(schema),
-            self._config_entry.options,
-        )
+        if self._show_travel_time:
+            schema[vol.Optional(OPTION_FULL_TRAVEL_TIME_SECS)] = vol.All(
+                vol.Coerce(float), vol.Range(min=0.1)
+            )
+        return vol.Schema(schema)
