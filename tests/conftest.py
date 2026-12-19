@@ -54,13 +54,11 @@ class FakeClock:
     * ``settle()``: run everything that is ready *without* waiting for tasks
       that are still sleeping. Prefer it over ``hass.async_block_till_done()``
       while a timed move is in flight: ``async_block_till_done`` waits for
-      tracked tasks, i.e. it would sit in a sleep for the full travel time.
+      tracked tasks, so it can stall on long-running tasks (e.g. the
+      calibration trial) instead of just running what is ready.
 
     Because real time keeps flowing underneath, values are exact only to a
     few milliseconds; compare times with ``pytest.approx``.
-
-    Works with the current ``hass.async_create_task(asyncio.sleep(...))``
-    implementation and with an ``async_call_later``-based one.
     """
 
     def __init__(self, hass: HomeAssistant, real_loop_time) -> None:

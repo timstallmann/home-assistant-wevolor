@@ -69,6 +69,7 @@ WevolorConfigEntry: TypeAlias = ConfigEntry[WevolorRuntimeData]
 
 async def async_setup_entry(hass: HomeAssistant, entry: WevolorConfigEntry) -> bool:
     """Set up Wevolor Control for Levolor Motorized Blinds from a config entry."""
+    # TODO(1.3): remove pre-release migration
     _async_migrate_branch_identifiers(hass, entry)
 
     runtime_data = WevolorRuntimeData(
@@ -139,6 +140,7 @@ async def _async_update_listener(
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+# TODO(1.3): remove pre-release migration
 @callback
 def _async_migrate_branch_identifiers(
     hass: HomeAssistant, entry: WevolorConfigEntry
