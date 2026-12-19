@@ -32,7 +32,7 @@ Available services: `cover.open_cover`, `cover.close_cover`, `cover.stop_cover`.
 
 If the Wevolor hub rejects a command, doesn't respond within 10 seconds, or can't be reached, the action fails with an error. You'll see it in the UI, and an automation or script stops at that step unless the step has `continue_on_error: true`. A failed stop is retried once before the error is raised.
 
-All groups that use the same Wevolor hub share one queue: commands to a hub are sent one at a time, so a scene that moves several groups sends them one after another. If the hub is offline, each queued command can take up to 10 seconds to fail.
+All groups that use the same Wevolor hub share one queue: commands to a hub are sent one at a time, so a scene that moves several groups sends them one after another. If the hub is offline, each command takes up to 10 seconds to fail, and queued commands wait for those ahead of them: the third command in the queue can take about 30 seconds to fail.
 
 ## Button
 
@@ -44,7 +44,7 @@ Each group (config entry) appears as a device named "Wevolor <group name>", hold
 
 ## Options
 
-Open *Settings → Devices & services → Wevolor*, then **Configure** on a group. All options are off by default; with everything off, the integration behaves as it did in 1.1.x.
+Open *Settings → Devices & services → Wevolor*, then **Configure** on a group. All options are off by default; with everything off, the integration behaves as it did in 1.1.x, apart from the error reporting, command queuing and Stop retry described above.
 
 ```
   experimental_positioning:
@@ -66,8 +66,8 @@ The Wevolor hub can't report where a blind is, so this mode estimates the positi
 
 - To move to a position, the integration sends Open or Close, then sends Stop after the matching fraction of the full travel time (for example, from 100 to 25 takes 75 % of the travel time).
 - Setting the position to 0 or 100 sends a plain Close or Open, with no timed Stop; the motor stops at its end point by itself.
-- The position is updated when a move starts and when it ends (or is stopped), not continuously while the blind moves. The `target_position` and `movement_direction` attributes show a move in progress.
-- The estimated position is restored after a Home Assistant restart.
+- While the blind moves, the reported position is updated about every 15 seconds, and again when the move ends (or is stopped). The `target_position` and `movement_direction` attributes show a move in progress.
+- The estimated position is restored after a Home Assistant restart. If a blind was moving at that moment, it is assumed to have reached the end of its travel (see the limitations below).
 
 To get a first travel time, fully close the blind, time a complete open with a stopwatch, enable the option and enter that time. Guided calibration (below) can then refine it.
 
@@ -119,7 +119,10 @@ These apply to experimental timed positioning:
 - **Speed isn't constant.** Roller blinds often move faster or slower as the fabric rolls up, so a timed position near the middle can be off even with a good travel time.
 - **One travel time per group.** A group with blinds of different sizes uses one travel time for all of them, so partial positions differ between blinds.
 - **Starting position.** When you first enable the option, the blind is assumed to be fully open. Fully open or close it once from Home Assistant to start from a known position.
-- **Restart or reload during a move.** If Home Assistant restarts, or the integration reloads (e.g. after changing options), while a blind is moving, no Stop is sent: the blind runs to the end of its travel, and the estimate is left stale (typically at the position where the move started). Fully open or close the blind to correct it.
+- **Restart or reload during a move.** If Home Assistant restarts, or the integration reloads (e.g. after changing options), while a blind is moving, no Stop is sent: the blind runs to the end of its travel. The estimate is restored as fully open or fully closed (in the direction it was moving), but not anchored, so the next set-position to 0 or 100 is sent.
+- **Failed Stop.** If a Stop fails (also after its retry), whether you pressed Stop or it ended a partial move, the blind most likely keeps going, so the estimate jumps to the end point in the direction it was moving.
+- **Delayed timed stops.** The Stop that ends a partial move waits its turn in the hub's queue. If commands to other groups on the same hub are ahead of it (for example one waiting out the 10 second timeout of an unresponsive hub), the Stop is sent late and the blind overshoots the requested position.
+- **Skipped set-position after remote/app use.** The 12-hour skip only knows about commands sent from Home Assistant. If someone moved the blind with the remote or app since, a set-position to the position Home Assistant last sent is still skipped. Press Open or Close in Home Assistant to resync.
 - **Set-position while moving.** Setting the position (1 to 99) to where the blind is currently estimated to be, while it's moving, stops it there rather than being ignored.
 - Tilt isn't tracked.
 
