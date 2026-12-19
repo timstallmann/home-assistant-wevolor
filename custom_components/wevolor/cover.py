@@ -410,7 +410,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
             return self._move_seq
 
         self._sync_current_position()
-        self._cancel_scheduled_stop()
+        self._cancel_completion_timer()
         self._clear_anchor()
         self._movement_direction = direction
         self._target_position = target_position
@@ -497,14 +497,14 @@ class WevolorShade(CoverEntity, RestoreEntity):
             self._target_position,
             self._movement_direction,
         )
-        self._cancel_scheduled_stop()
+        self._cancel_completion_timer()
         self._target_position = None
         self._movement_direction = None
         self._movement_started_monotonic = None
         self._movement_start_position = None
 
-    def _cancel_scheduled_stop(self) -> None:
-        """Cancel a scheduled stop callback if one exists."""
+    def _cancel_completion_timer(self) -> None:
+        """Cancel the scheduled move completion if one exists."""
         if self._completion_unsub is not None:
             _LOGGER.debug(
                 "Cancelling scheduled completion for Wevolor cover %s", self.entity_id
@@ -531,7 +531,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
         self,
         seq: int,
         duration_seconds: float,
-        target_position: int | None,
+        target_position: int,
         *,
         send_stop: bool,
     ) -> None:
@@ -541,7 +541,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
         so ``async_block_till_done`` and shutdown never wait for a move, and
         removal can cancel it synchronously.
         """
-        self._cancel_scheduled_stop()
+        self._cancel_completion_timer()
         _LOGGER.debug(
             "Scheduling completion for Wevolor cover %s in %.3fs; target=%s send_stop=%s",
             self.entity_id,
