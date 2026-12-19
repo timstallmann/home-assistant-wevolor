@@ -184,7 +184,7 @@ async def test_favorite_button_press_unanchors_cover(hass, fake_clock) -> None:
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    cover = hass.data[DOMAIN][entry.entry_id].cover
+    cover = entry.runtime_data.cover
     assert cover is not None
     await hass.services.async_call(
         "cover", "open_cover", {"entity_id": "cover.wevolor_all_blinds"}, blocking=True

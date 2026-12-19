@@ -111,3 +111,119 @@ async def test_calibration_trial_aborts_on_hub_error(hass, fake_clock) -> None:
     assert coordinator.active is False
     assert coordinator.awaiting_observation is False
     assert cover.calibration_travel_time is None
+
+
+def _coordinator(hass, cover) -> WevolorCalibrationCoordinator:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={},
+        options={
+            OPTION_EXPERIMENTAL_POSITIONING: True,
+            OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
+        },
+    )
+    entry.add_to_hass(hass)
+    runtime_data = WevolorRuntimeData(entry=entry, client=cast(Any, SimpleNamespace()))
+    coordinator = WevolorCalibrationCoordinator(hass, runtime_data)
+    coordinator.register_cover(cast(Any, cover))
+    return coordinator
+
+
+class _BrokenCover(DummyCover):
+    """Cover raising something unexpected."""
+
+    async def async_open_cover(self, **kwargs):
+        """Fail with a non-HomeAssistantError."""
+        raise RuntimeError("boom")
+
+
+async def test_calibration_unexpected_exception_sets_error(hass, fake_clock) -> None:
+    """Any unexpected exception ends calibration with 'error' and notifies."""
+    cover = _BrokenCover()
+    coordinator = _coordinator(hass, cover)
+    updates: list[str] = []
+    coordinator.register_listener(lambda: updates.append(coordinator.last_status))
+
+    await coordinator.async_start()
+    await fake_clock.settle()
+
+    assert coordinator.last_status == "error"
+    assert coordinator.active is False
+    assert coordinator.awaiting_observation is False
+    assert cover.calibration_travel_time is None
+    assert updates[-1] == "error"
+
+
+class _StuckCover(DummyCover):
+    """Cover whose open 'succeeds' but the estimate never reaches 100 %.
+
+    Stands in for someone pressing Stop (or another command) mid-anchor.
+    """
+
+    async def async_open_cover(self, **kwargs):
+        """Record the open without reaching the endpoint."""
+        self.calls.append(("open",))
+        self.current_cover_position = 40
+
+
+async def test_calibration_interrupted_anchor(hass, fake_clock) -> None:
+    """The trial verifies the anchoring open actually completed."""
+    cover = _StuckCover()
+    coordinator = _coordinator(hass, cover)
+
+    await coordinator.async_start()
+    await fake_clock.advance(11.0)
+
+    assert coordinator.last_status == "interrupted"
+    assert coordinator.active is False
+    # Never moved to the target from an unknown position.
+    assert cover.calls == [("open",)]
+
+
+async def test_calibration_interrupted_target_move(hass, fake_clock) -> None:
+    """A cover still moving / elsewhere after the target move aborts too."""
+    cover = DummyCover()
+    coordinator = _coordinator(hass, cover)
+
+    await coordinator.async_start()
+    await fake_clock.advance(11.0)
+    assert coordinator.last_status == "moving_to_target"
+    cover.is_closing = True
+    await fake_clock.advance(6.0)
+
+    assert coordinator.last_status == "interrupted"
+    assert coordinator.awaiting_observation is False
+
+
+async def test_calibration_restart_cancels_previous_trial(hass, fake_clock) -> None:
+    """Starting again mid-trial cancels the old trial (no duplicate moves)."""
+    cover = DummyCover()
+    coordinator = _coordinator(hass, cover)
+
+    await coordinator.async_start()
+    await fake_clock.advance(2.0)
+    await coordinator.async_start()
+    await fake_clock.advance(20.0)
+
+    assert coordinator.trial_count == 1
+    assert cover.calls == [("open",), ("open",), ("set_position", 50)]
+    assert coordinator.last_status == "awaiting_observation"
+
+
+async def test_calibration_shutdown_cancels_trial(hass, fake_clock) -> None:
+    """async_shutdown cancels the running trial and re-raises cancellation."""
+    cover = DummyCover()
+    coordinator = _coordinator(hass, cover)
+
+    await coordinator.async_start()
+    task = coordinator._task
+    assert task is not None
+    await fake_clock.advance(2.0)
+    coordinator.async_shutdown()
+    await fake_clock.settle()
+
+    assert task.cancelled()
+    assert coordinator.active is False
+    await fake_clock.advance(30.0)
+    assert cover.calls == [("open",)]
+    assert cover.calibration_travel_time is None

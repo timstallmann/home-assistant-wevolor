@@ -3,96 +3,59 @@
 from __future__ import annotations
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import WevolorRuntimeData
-from .const import (
-    CONFIG_HOST,
-    CONFIG_NAME,
-    DOMAIN,
-    OPTION_EXPERIMENTAL_POSITIONING,
-    OPTION_FULL_TRAVEL_TIME_SECS,
-)
+from . import WevolorConfigEntry
+from .calibration import CALIBRATION_STATUSES, WevolorCalibrationCoordinator
+from .entity import WevolorCalibrationEntity, async_remove_calibration_entity
 
-CALIBRATION_STATUS_OPTIONS = [
-    "idle",
-    "starting",
-    "opening_to_anchor",
-    "moving_to_target",
-    "awaiting_observation",
-    "adjusting",
-    "complete",
-    "invalid_observation",
-    "missing_cover",
-    "error",
-]
+CALIBRATION_STATUS_KEY = "calibration_status"
+
+CALIBRATION_STATUS_OPTIONS = list(CALIBRATION_STATUSES)
 
 
-async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
-    """Set up calibration status sensor entities."""
-    runtime_data: WevolorRuntimeData = hass.data[DOMAIN][config_entry.entry_id]
-    if (
-        not runtime_data.get(OPTION_EXPERIMENTAL_POSITIONING, False)
-        or runtime_data.get(OPTION_FULL_TRAVEL_TIME_SECS) is None
-        or runtime_data.calibration is None
-    ):
+async def async_setup_entry(
+    hass: HomeAssistant,
+    config_entry: WevolorConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up the calibration status sensor."""
+    runtime_data = config_entry.runtime_data
+    if not runtime_data.calibration_configured:
+        async_remove_calibration_entity(
+            hass, config_entry, "sensor", CALIBRATION_STATUS_KEY
+        )
         return
-
+    assert runtime_data.calibration is not None
     async_add_entities(
-        [
-            WevolorCalibrationStatusSensor(
-                runtime_data.get(CONFIG_HOST),
-                runtime_data.get(CONFIG_NAME),
-                runtime_data.calibration,
-            )
-        ]
+        [WevolorCalibrationStatusSensor(config_entry, runtime_data.calibration)]
     )
 
 
-class WevolorCalibrationStatusSensor(SensorEntity):
-    """Sensor reporting the current calibration workflow status."""
+class WevolorCalibrationStatusSensor(WevolorCalibrationEntity, SensorEntity):
+    """Sensor reporting the current calibration workflow status.
 
-    _attr_has_entity_name = True
+    The only calibration entity carrying the detailed state as attributes.
+    """
+
     _attr_device_class = SensorDeviceClass.ENUM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_options = CALIBRATION_STATUS_OPTIONS
-    _attr_translation_key = "calibration_status"
 
-    def __init__(self, host: str, name: str, calibration) -> None:
+    def __init__(
+        self,
+        entry: WevolorConfigEntry,
+        calibration: WevolorCalibrationCoordinator,
+    ) -> None:
         """Initialize the calibration status sensor."""
-        super().__init__()
-        self._calibration = calibration
-        self._remove_listener = None
-        self._attr_unique_id = f"sensor.wevolor_{name}_calibration_status"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{host}:{name}")},
-            manufacturer="Wevolor",
-            model="Levolor Blind Group",
-            name=f"Wevolor {name}",
-            configuration_url=f"http://{host}",
-        )
-
-    async def async_added_to_hass(self) -> None:
-        """Subscribe to calibration state updates."""
-        await super().async_added_to_hass()
-        self._remove_listener = self._calibration.register_listener(
-            self.async_write_ha_state
-        )
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Remove the calibration state subscription."""
-        if self._remove_listener is not None:
-            self._remove_listener()
-            self._remove_listener = None
-        await super().async_will_remove_from_hass()
+        super().__init__(entry, calibration, CALIBRATION_STATUS_KEY)
 
     @property
     def native_value(self) -> str:
         """Return the current calibration status."""
-        status = self._calibration.last_status
-        if status is None:
-            return "idle"
-        return status
+        return self._calibration.last_status
 
     @property
     def extra_state_attributes(self) -> dict[str, str | int | float | bool | None]:

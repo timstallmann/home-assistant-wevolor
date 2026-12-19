@@ -28,7 +28,6 @@ def _create_cover(
     client = AsyncMock()
     cover = WevolorShade(
         client,
-        host="192.168.1.1",
         channels=[1],
         name="office",
         experimental_positioning=experimental_positioning,

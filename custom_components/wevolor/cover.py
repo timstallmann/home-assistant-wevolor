@@ -21,14 +21,15 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from . import WevolorRuntimeData
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from . import WevolorConfigEntry
+from .entity import wevolor_device_info
 from .wevolor_client import WevolorClient
 from .const import (
-    CONFIG_HOST,
     CONFIG_CHANNEL_,
     CONFIG_NAME,
     CONFIG_TILT,
-    DOMAIN,
     OPTION_EXPERIMENTAL_POSITIONING,
     OPTION_FULL_TRAVEL_TIME_SECS,
     OPTION_TREAT_FAVORITE_AS_CLOSED,
@@ -48,27 +49,33 @@ MIN_POSITION_DELTA = 1
 ANCHOR_TTL_SECS = 12 * 60 * 60
 
 
-async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
+async def async_setup_entry(
+    hass: HomeAssistant,
+    config_entry: WevolorConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
     """Set up the Wevolor shades."""
-
-    runtime_data: WevolorRuntimeData = hass.data[DOMAIN][config_entry.entry_id]
+    runtime_data = config_entry.runtime_data
     channels = [i for i in range(1, 7) if runtime_data.get(f"{CONFIG_CHANNEL_}{i}")]
 
     entity = WevolorShade(
         runtime_data.client,
-        runtime_data.get(CONFIG_HOST),
         channels,
         runtime_data.get(CONFIG_NAME),
-        runtime_data.get(CONFIG_TILT, False),
-        runtime_data.get(OPTION_EXPERIMENTAL_POSITIONING, False),
-        runtime_data.get(OPTION_FULL_TRAVEL_TIME_SECS),
-        runtime_data.get(OPTION_TREAT_FAVORITE_AS_CLOSED, False),
+        device_info=wevolor_device_info(config_entry),
+        support_tilt=runtime_data.get(CONFIG_TILT, False),
+        experimental_positioning=runtime_data.get(
+            OPTION_EXPERIMENTAL_POSITIONING, False
+        ),
+        full_travel_time_secs=runtime_data.get(OPTION_FULL_TRAVEL_TIME_SECS),
+        treat_favorite_as_closed=runtime_data.get(
+            OPTION_TREAT_FAVORITE_AS_CLOSED, False
+        ),
     )
     runtime_data.cover = entity
     if runtime_data.calibration is not None:
         runtime_data.calibration.register_cover(entity)
-    entities = [entity]
-    async_add_entities(entities)
+    async_add_entities([entity])
 
 
 class WevolorShade(CoverEntity, RestoreEntity):
@@ -101,9 +108,10 @@ class WevolorShade(CoverEntity, RestoreEntity):
     def __init__(
         self,
         wevolor: WevolorClient,
-        host: str,
         channels: list[int],
         name: str,
+        *,
+        device_info: DeviceInfo | None = None,
         support_tilt: bool = False,
         experimental_positioning: bool = False,
         full_travel_time_secs: float | None = None,
@@ -117,14 +125,9 @@ class WevolorShade(CoverEntity, RestoreEntity):
         self._full_travel_time_secs = full_travel_time_secs
         self._treat_favorite_as_closed = treat_favorite_as_closed
         self._calibration_travel_time_secs: float | None = None
+        # Name and unique_id are unchanged since 1.1.x (stable entity IDs).
         self._attr_name = f"Wevolor {name}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{host}:{name}")},
-            manufacturer="Wevolor",
-            model="Levolor Blind Group",
-            name=f"Wevolor {name}",
-            configuration_url=f"http://{host}",
-        )
+        self._attr_device_info = device_info
         self._attr_device_class = CoverDeviceClass.SHADE
         self._attr_supported_features = (
             CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
@@ -667,3 +670,12 @@ class WevolorShade(CoverEntity, RestoreEntity):
     def set_calibration_travel_time(self, travel_time: float | None) -> None:
         """Override the travel-time estimate during guided calibration."""
         self._calibration_travel_time_secs = travel_time
+
+    def set_full_travel_time(self, travel_time: float) -> None:
+        """Apply a changed configured travel time without reloading.
+
+        Only used while timed positioning stays enabled (old and new travel
+        time both set), so the supported features don't change. A move in
+        progress keeps its already scheduled completion.
+        """
+        self._full_travel_time_secs = travel_time

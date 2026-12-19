@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, Protocol, get_args
 
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
@@ -18,23 +19,74 @@ from .const import (
 )
 
 if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
-    from homeassistant.core import HomeAssistant
-
     from . import WevolorRuntimeData
-    from .cover import WevolorShade
 
 _LOGGER = logging.getLogger(__name__)
 
+CalibrationStatus = Literal[
+    "idle",
+    "starting",
+    "opening_to_anchor",
+    "moving_to_target",
+    "awaiting_observation",
+    "adjusting",
+    "complete",
+    "invalid_observation",
+    "interrupted",
+    "missing_cover",
+    "error",
+]
+CALIBRATION_STATUSES: tuple[CalibrationStatus, ...] = get_args(CalibrationStatus)
+
+FULLY_OPEN = 100
+
+
+class CalibrationCover(Protocol):
+    """What calibration needs from the cover entity (``WevolorShade``)."""
+
+    @property
+    def current_cover_position(self) -> int | None:
+        """Return the estimated position."""
+
+    @property
+    def is_opening(self) -> bool | None:
+        """Return whether the cover is opening."""
+
+    @property
+    def is_closing(self) -> bool | None:
+        """Return whether the cover is closing."""
+
+    def set_calibration_travel_time(self, travel_time: float | None) -> None:
+        """Override the travel time while calibrating."""
+
+    def set_full_travel_time(self, travel_time: float) -> None:
+        """Set the configured travel time in place."""
+
+    async def async_open_cover(self) -> None:
+        """Fully open (always sends)."""
+
+    async def async_set_cover_position(self, *, position: int) -> None:
+        """Timed move to a position."""
+
+
+class CalibrationInterrupted(Exception):
+    """The cover didn't end up where a calibration step sent it."""
+
 
 class WevolorCalibrationCoordinator:
-    """Coordinate guided calibration for timed positioning."""
+    """Coordinate guided calibration for timed positioning.
+
+    A trial opens the cover fully (anchor), waits for the full travel time,
+    then moves it to CALIBRATION_TARGET_POSITION using the working travel time
+    and asks the user for the observed position. The trial runs as a config
+    entry background task, so unloading/reloading the entry cancels it.
+    """
 
     def __init__(self, hass: HomeAssistant, runtime_data: WevolorRuntimeData) -> None:
         """Initialize calibration state."""
         self._hass = hass
         self._runtime_data = runtime_data
-        self._cover: WevolorShade | None = None
+        self._cover: CalibrationCover | None = None
         self._listeners: list[Callable[[], None]] = []
         self._task: asyncio.Task[None] | None = None
         self.active = False
@@ -43,14 +95,14 @@ class WevolorCalibrationCoordinator:
         self.last_observed_open_percent: float | None = None
         self.last_refined_travel_time: float | None = None
         self.working_travel_time: float | None = None
-        self.last_status = "idle"
+        self.last_status: CalibrationStatus = "idle"
 
-    def register_cover(self, cover: WevolorShade) -> None:
+    def register_cover(self, cover: CalibrationCover) -> None:
         """Register the cover used for calibration moves."""
         self._cover = cover
 
     def register_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
-        """Register a state-update listener."""
+        """Register a state-update listener; returns its remover."""
         self._listeners.append(listener)
 
         def _remove() -> None:
@@ -88,7 +140,7 @@ class WevolorCalibrationCoordinator:
 
     @property
     def status_attributes(self) -> dict[str, str | int | float | bool | None]:
-        """Expose calibration state for UI entities."""
+        """Expose calibration state for the status sensor."""
         return {
             "active": self.active,
             "awaiting_observation": self.awaiting_observation,
@@ -118,8 +170,8 @@ class WevolorCalibrationCoordinator:
         self.last_status = "starting"
         if self._cover is not None:
             self._cover.set_calibration_travel_time(self.working_travel_time)
-        self._notify_listeners()
-        self._task = self._hass.async_create_task(self._async_run_trial())
+        self.async_notify_listeners()
+        self._start_trial()
 
     async def async_submit_observed_position(
         self, observed_open_percent: float
@@ -141,7 +193,7 @@ class WevolorCalibrationCoordinator:
         current_travel_time = self.working_travel_time
         if current_travel_time is None or observed_delta <= 0:
             self.last_status = "invalid_observation"
-            self._notify_listeners()
+            self.async_notify_listeners()
             return
 
         refined_travel_time = current_travel_time * (commanded_delta / observed_delta)
@@ -152,10 +204,15 @@ class WevolorCalibrationCoordinator:
             self.awaiting_observation = False
             self.active = False
             self.working_travel_time = refined_travel_time
+            persisted = round(refined_travel_time, 3)
             if self._cover is not None:
+                # Apply in place right away; the options update listener then
+                # sees only the travel time changed and skips the reload, so
+                # this "complete" status survives.
+                self._cover.set_full_travel_time(persisted)
                 self._cover.set_calibration_travel_time(None)
-            await self._async_persist_travel_time(refined_travel_time)
-            self._notify_listeners()
+            self._persist_travel_time(persisted)
+            self.async_notify_listeners()
             return
 
         self.last_status = "adjusting"
@@ -163,56 +220,97 @@ class WevolorCalibrationCoordinator:
         self.working_travel_time = refined_travel_time
         if self._cover is not None:
             self._cover.set_calibration_travel_time(refined_travel_time)
-        self._notify_listeners()
-        self._task = self._hass.async_create_task(self._async_run_trial())
+        self.async_notify_listeners()
+        self._start_trial()
+
+    @callback
+    def async_shutdown(self) -> None:
+        """Cancel a running trial (entry unload/reload)."""
+        self._cancel_task()
+        self.active = False
+        self.awaiting_observation = False
+        self._listeners.clear()
+
+    def _start_trial(self) -> None:
+        """Run the next trial as a background task tied to the config entry."""
+        self._task = self._runtime_data.entry.async_create_background_task(
+            self._hass,
+            self._async_run_trial(),
+            name=f"wevolor calibration {self._runtime_data.entry.title}",
+        )
 
     async def _async_run_trial(self) -> None:
         """Run a single full-open then midpoint calibration trial."""
-        if self._cover is None:
+        cover = self._cover
+        if cover is None:
             self.last_status = "missing_cover"
             self.active = False
-            self._notify_listeners()
+            self.async_notify_listeners()
             return
 
         self.trial_count += 1
         self.last_status = "opening_to_anchor"
-        self._notify_listeners()
+        self.async_notify_listeners()
         _LOGGER.debug("Starting Wevolor calibration trial %s", self.trial_count)
+        travel_time = self.working_travel_time or 0.0
         try:
-            self._cover.set_calibration_travel_time(self.working_travel_time)
-            await self._cover.async_open_cover()
-            await asyncio.sleep(
-                (self.working_travel_time or 0) + CALIBRATION_SETTLE_SECONDS
-            )
+            cover.set_calibration_travel_time(self.working_travel_time)
+            await cover.async_open_cover()
+            await asyncio.sleep(travel_time + CALIBRATION_SETTLE_SECONDS)
+            self._check_reached(cover, FULLY_OPEN)
+
             self.last_status = "moving_to_target"
-            self._notify_listeners()
-            await self._cover.async_set_cover_position(position=self.target_position)
-            await asyncio.sleep(
-                ((self.working_travel_time or 0) / 2) + CALIBRATION_SETTLE_SECONDS
-            )
-            self.awaiting_observation = True
-            self.last_status = "awaiting_observation"
-            self._notify_listeners()
+            self.async_notify_listeners()
+            await cover.async_set_cover_position(position=self.target_position)
+            await asyncio.sleep(travel_time / 2 + CALIBRATION_SETTLE_SECONDS)
+            self._check_reached(cover, self.target_position)
         except asyncio.CancelledError:
             _LOGGER.debug("Cancelled Wevolor calibration trial %s", self.trial_count)
-            return
+            raise
+        except CalibrationInterrupted as err:
+            _LOGGER.warning(
+                "Wevolor calibration trial %s interrupted: %s", self.trial_count, err
+            )
+            self._abort(cover, "interrupted")
         except HomeAssistantError as err:
             # Hub rejected/timed out a move: abort calibration instead of
             # asking the user to observe a position the blind never reached.
             _LOGGER.error(
                 "Wevolor calibration trial %s aborted: %s", self.trial_count, err
             )
-            self.active = False
-            self.awaiting_observation = False
-            self.last_status = "error"
-            self._cover.set_calibration_travel_time(None)
-            self._notify_listeners()
+            self._abort(cover, "error")
+        except Exception:
+            _LOGGER.exception(
+                "Unexpected error in Wevolor calibration trial %s", self.trial_count
+            )
+            self._abort(cover, "error")
+        else:
+            self.awaiting_observation = True
+            self.last_status = "awaiting_observation"
+            self.async_notify_listeners()
 
-    async def _async_persist_travel_time(self, travel_time: float) -> None:
+    @staticmethod
+    def _check_reached(cover: CalibrationCover, position: int) -> None:
+        """Raise if the cover isn't idle at *position* (stopped/moved by someone)."""
+        if cover.is_opening or cover.is_closing:
+            raise CalibrationInterrupted(f"cover still moving, expected {position} %")
+        current = cover.current_cover_position
+        if current != position:
+            raise CalibrationInterrupted(f"cover at {current} %, expected {position} %")
+
+    def _abort(self, cover: CalibrationCover, status: CalibrationStatus) -> None:
+        """End calibration with *status*, restoring the configured travel time."""
+        self.active = False
+        self.awaiting_observation = False
+        self.last_status = status
+        cover.set_calibration_travel_time(None)
+        self.async_notify_listeners()
+
+    def _persist_travel_time(self, travel_time: float) -> None:
         """Persist a refined travel time into config-entry options."""
-        entry: ConfigEntry = self._runtime_data.entry
+        entry = self._runtime_data.entry
         updated_options = dict(entry.options)
-        updated_options[OPTION_FULL_TRAVEL_TIME_SECS] = round(travel_time, 3)
+        updated_options[OPTION_FULL_TRAVEL_TIME_SECS] = travel_time
         self._hass.config_entries.async_update_entry(entry, options=updated_options)
 
     def _cancel_task(self) -> None:
@@ -223,7 +321,8 @@ class WevolorCalibrationCoordinator:
         if self._cover is not None:
             self._cover.set_calibration_travel_time(None)
 
-    def _notify_listeners(self) -> None:
+    @callback
+    def async_notify_listeners(self) -> None:
         """Notify UI entities that calibration state changed."""
         for listener in list(self._listeners):
             listener()

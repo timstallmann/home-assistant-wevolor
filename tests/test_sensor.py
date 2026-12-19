@@ -99,7 +99,7 @@ def _make_coordinator(hass) -> WevolorCalibrationCoordinator:
     """Build a minimal coordinator (with a registered cover) for unit tests."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        data={},
+        data=_COMMON_DATA,
         options={
             OPTION_EXPERIMENTAL_POSITIONING: True,
             OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
@@ -113,20 +113,12 @@ def _make_coordinator(hass) -> WevolorCalibrationCoordinator:
 
 
 def _make_sensor(coordinator) -> WevolorCalibrationStatusSensor:
-    return WevolorCalibrationStatusSensor("192.168.1.1", "test", coordinator)
+    return WevolorCalibrationStatusSensor(coordinator._runtime_data.entry, coordinator)
 
 
 def test_sensor_initial_value_is_idle(hass) -> None:
     """Sensor should return 'idle' when calibration has not started."""
     coordinator = _make_coordinator(hass)
-    sensor = _make_sensor(coordinator)
-    assert sensor.native_value == "idle"
-
-
-def test_sensor_none_status_normalised_to_idle(hass) -> None:
-    """Sensor should normalise a None last_status to 'idle'."""
-    coordinator = _make_coordinator(hass)
-    coordinator.last_status = None  # type: ignore[assignment]
     sensor = _make_sensor(coordinator)
     assert sensor.native_value == "idle"
 
@@ -170,7 +162,9 @@ def test_sensor_options_list_covers_all_statuses(hass) -> None:
 
 
 def _make_number(coordinator) -> WevolorObservedOpenPercentNumber:
-    return WevolorObservedOpenPercentNumber("192.168.1.1", "test", coordinator)
+    return WevolorObservedOpenPercentNumber(
+        coordinator._runtime_data.entry, coordinator
+    )
 
 
 def test_number_unavailable_when_idle(hass) -> None:
