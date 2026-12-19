@@ -2,6 +2,7 @@
 
 from unittest.mock import AsyncMock, patch
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import device_registry
 from homeassistant.core import State
 from pytest_homeassistant_custom_component.common import (
@@ -9,6 +10,7 @@ from pytest_homeassistant_custom_component.common import (
     mock_restore_cache,
 )
 from homeassistant.helpers import entity_registry
+from homeassistant.helpers.entity import generate_entity_id
 
 from custom_components.wevolor.const import (
     DOMAIN,
@@ -289,3 +291,80 @@ async def test_restart_restores_ha_current_position(hass) -> None:
     # No duplicate/extra position attributes when idle.
     assert "target_position" not in state.attributes
     assert "movement_direction" not in state.attributes
+
+
+async def test_upgrade_from_1_1_keeps_entity_ids(hass) -> None:
+    """Registry entries created by 1.1.x are reused: same IDs, no ``_2``.
+
+    Unique IDs/entity IDs are derived exactly as on ``main`` (1.1.x):
+    cover unique_id ``"cover.wevolor_" + name``, Favorite button unique_id
+    ``generate_entity_id("button.wevolor_{}", name, None, hass)``, entity IDs
+    from the names ``Wevolor <name>`` / ``Wevolor <name> to Favorite Position``.
+    """
+    names = ["Living Room", "Bedroom"]
+    entries = []
+    registry = entity_registry.async_get(hass)
+    for index, name in enumerate(names):
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id=name,
+            title=name,
+            data={
+                **_COMMON_DATA,
+                CONFIG_NAME: name,
+                CONFIG_CHANNEL_1: index == 0,
+                CONFIG_CHANNEL_6: index == 1,
+                CONFIG_TILT: index == 1,
+            },
+        )
+        entry.add_to_hass(hass)
+        entries.append(entry)
+        registry.async_get_or_create(
+            "cover",
+            DOMAIN,
+            "cover.wevolor_" + name,
+            suggested_object_id=f"Wevolor {name}",
+            config_entry=entry,
+        )
+        registry.async_get_or_create(
+            "button",
+            DOMAIN,
+            generate_entity_id("button.wevolor_{}", name, None, hass),
+            suggested_object_id=f"Wevolor {name} to Favorite Position",
+            config_entry=entry,
+        )
+    before = {
+        reg_entry.entity_id: reg_entry.unique_id
+        for reg_entry in registry.entities.values()
+    }
+    assert set(before) == {
+        "cover.wevolor_living_room",
+        "button.wevolor_living_room_to_favorite_position",
+        "cover.wevolor_bedroom",
+        "button.wevolor_bedroom_to_favorite_position",
+    }
+
+    hub = AsyncMock()
+    with patch("custom_components.wevolor.wevolor_client.Wevolor", return_value=hub):
+        # Setting up the domain loads every entry, like an HA restart.
+        assert await hass.config_entries.async_setup(entries[0].entry_id)
+        await hass.async_block_till_done()
+    assert all(entry.state is ConfigEntryState.LOADED for entry in entries)
+
+    after = {
+        reg_entry.entity_id: reg_entry.unique_id
+        for reg_entry in registry.entities.values()
+    }
+    assert after == before
+    for entity_id in before:
+        assert hass.states.get(entity_id) is not None, entity_id
+        assert not entity_id.endswith("_2")
+    assert len(hass.states.async_all()) == len(before)
+
+    # The pre-existing entities are attached to their entry's new device.
+    devices = device_registry.async_get(hass)
+    for entry in entries:
+        device = devices.async_get_device(identifiers={(DOMAIN, entry.entry_id)})
+        assert device is not None
+        attached = entity_registry.async_entries_for_device(registry, device.id)
+        assert len(attached) == 2
