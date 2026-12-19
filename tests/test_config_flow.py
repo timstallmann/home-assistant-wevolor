@@ -1,12 +1,13 @@
 """Tests for config and options flows."""
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import voluptuous as vol
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.wevolor import only_travel_time_changed
+from custom_components.wevolor import only_travel_time_changed, wevolor_client
 from custom_components.wevolor.const import (
     DEFAULT_EXPERIMENTAL_POSITIONING,
     DEFAULT_TREAT_FAVORITE_AS_CLOSED,
@@ -315,7 +316,7 @@ async def test_user_flow_creates_entry(hass) -> None:
     """The user step validates the hub and creates a VERSION 1 entry."""
     hub = AsyncMock()
     hub.get_status.return_value = {"remote": "Living room"}
-    with patch("custom_components.wevolor.config_flow.Wevolor", return_value=hub):
+    with patch("custom_components.wevolor.wevolor_client.Wevolor", return_value=hub):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": "user"}
         )
@@ -334,14 +335,21 @@ async def test_user_flow_creates_entry(hass) -> None:
 
 @pytest.mark.parametrize(
     ("status", "side_effect", "error"),
-    [(None, None, "cannot_connect"), (None, RuntimeError("x"), "unknown")],
+    [
+        (None, None, "cannot_connect"),
+        # Any exception from the hub call is a connection problem now.
+        (None, RuntimeError("x"), "cannot_connect"),
+        ({}, None, "cannot_connect"),
+        ({"other": 1}, None, "cannot_connect"),
+        ("not a dict", None, "cannot_connect"),
+    ],
 )
 async def test_user_flow_errors(hass, status, side_effect, error) -> None:
     """Connection problems are shown as form errors."""
     hub = AsyncMock()
     hub.get_status.return_value = status
     hub.get_status.side_effect = side_effect
-    with patch("custom_components.wevolor.config_flow.Wevolor", return_value=hub):
+    with patch("custom_components.wevolor.wevolor_client.Wevolor", return_value=hub):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": "user"}
         )
@@ -351,3 +359,43 @@ async def test_user_flow_errors(hass, status, side_effect, error) -> None:
 
     assert result["type"] == "form"
     assert result["errors"] == {"base": error}
+
+
+async def test_user_flow_unexpected_error(hass) -> None:
+    """Errors outside the hub call are reported as unknown."""
+    with patch(
+        "custom_components.wevolor.config_flow.validate_input",
+        side_effect=RuntimeError("boom"),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "user"}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], _USER_INPUT
+        )
+
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "unknown"}
+
+
+async def test_user_flow_hub_timeout(hass, monkeypatch) -> None:
+    """A hub that never answers fails validation after the client timeout."""
+
+    async def _hang() -> dict:
+        await asyncio.Event().wait()
+        return {}
+
+    monkeypatch.setattr(wevolor_client, "COMMAND_TIMEOUT_SECS", 0.01)
+    hub = AsyncMock()
+    hub.get_status.side_effect = _hang
+    with patch("custom_components.wevolor.wevolor_client.Wevolor", return_value=hub):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "user"}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], _USER_INPUT
+        )
+
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "cannot_connect"}
+    hub.get_status.assert_awaited_once()

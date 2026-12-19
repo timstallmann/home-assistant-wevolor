@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from pywevolor import Wevolor
 import voluptuous as vol
 
 from homeassistant.config_entries import (
@@ -34,6 +33,7 @@ from .const import (
     OPTION_FULL_TRAVEL_TIME_SECS,
     OPTION_TREAT_FAVORITE_AS_CLOSED,
 )
+from .wevolor_client import WevolorClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,12 +53,18 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
-    """Validate the user input allows us to connect."""
+    """Validate the user input allows us to connect.
 
-    wevolor = Wevolor(data[CONFIG_HOST])
-    status = await wevolor.get_status()
+    Goes through WevolorClient so the check shares the per-host lock with
+    running entries and is bounded by its timeout (pywevolor alone would wait
+    up to aiohttp's 300 s default for an unresponsive host).
+    """
+    try:
+        status = await WevolorClient(hass, data[CONFIG_HOST]).get_status()
+    except HomeAssistantError as err:
+        raise CannotConnect from err
 
-    if not status:
+    if not isinstance(status, dict) or "remote" not in status:
         raise CannotConnect
 
     return status
