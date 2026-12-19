@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.components.cover import CoverEntityFeature
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.wevolor.cover import MAX_POSITION, MIN_POSITION, WevolorShade
 
@@ -138,9 +139,10 @@ async def test_open_cover_snaps_back_to_full_open(cover, fake_clock) -> None:
 
 async def test_failed_command_clears_motion_state(cover, fake_clock) -> None:
     """If the hub rejects the command, no move is tracked or scheduled."""
-    cover._wevolor.close_blinds.return_value = False
+    cover._wevolor.close_blinds.side_effect = HomeAssistantError("boom")
 
-    await cover.async_set_cover_position(position=50)
+    with pytest.raises(HomeAssistantError):
+        await cover.async_set_cover_position(position=50)
 
     assert not cover.is_closing
     assert cover._scheduled_completion_task is None
@@ -187,3 +189,66 @@ async def test_close_cover_dispatches_normal_close_when_option_off(
     client.favorite_blinds.assert_not_awaited()
     await fake_clock.advance(10.0)
     assert cover.current_cover_position == MIN_POSITION
+
+
+async def test_failed_open_raises_and_keeps_position(cover, fake_clock) -> None:
+    """A failed open raises, clears motion and keeps the previous estimate."""
+    cover._current_position = 30
+    cover._wevolor.open_blinds.side_effect = HomeAssistantError("boom")
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_open_cover()
+
+    assert not cover.is_opening
+    assert cover._scheduled_completion_task is None
+    assert cover.current_cover_position == 30
+    # Not recorded as a full open: the next open must send again.
+    cover._wevolor.open_blinds.side_effect = None
+    await cover.async_open_cover()
+    assert cover._wevolor.open_blinds.await_count == 2
+
+
+async def test_failed_close_raises_and_clears_motion(cover, fake_clock) -> None:
+    """A failed close raises and clears motion state."""
+    cover._wevolor.close_blinds.side_effect = HomeAssistantError("boom")
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_close_cover()
+
+    assert not cover.is_closing
+    assert cover._scheduled_completion_task is None
+    assert cover.current_cover_position == MAX_POSITION
+    cast(Mock, cover.async_write_ha_state).assert_called()
+
+
+async def test_failed_stop_raises(cover, fake_clock) -> None:
+    """A failed explicit stop propagates to the caller."""
+    cover._wevolor.stop_blinds.side_effect = HomeAssistantError("boom")
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_stop_cover()
+
+
+async def test_failed_timed_stop_is_logged_not_raised(
+    cover, fake_clock, caplog
+) -> None:
+    """The background timed stop logs a failure instead of crashing the task."""
+    cover._wevolor.stop_blinds.side_effect = HomeAssistantError("boom")
+
+    await cover.async_set_cover_position(position=50)
+    await fake_clock.advance(5.0)
+
+    cover._wevolor.stop_blinds.assert_awaited_once_with([1])
+    assert not cover.is_closing
+    assert "Timed stop failed" in caplog.text
+
+
+async def test_failed_tilt_raises(hass) -> None:
+    """Tilt command failures propagate."""
+    cover = _create_cover(hass)
+    cast(AsyncMock, cover._wevolor).open_blinds_tilt.side_effect = HomeAssistantError(
+        "boom"
+    )
+
+    with pytest.raises(HomeAssistantError):
+        await cover.async_open_cover_tilt()

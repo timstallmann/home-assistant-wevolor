@@ -39,7 +39,7 @@ class WevolorRuntimeData:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Wevolor Control for Levolor Motorized Blinds from a config entry."""
     runtime_data = WevolorRuntimeData(
-        client=WevolorClient(host=entry.data[CONFIG_HOST]),
+        client=WevolorClient(hass, entry.data[CONFIG_HOST]),
         entry=entry,
     )
     runtime_data.calibration = WevolorCalibrationCoordinator(hass, runtime_data)

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -75,3 +76,38 @@ async def test_calibration_refines_in_memory_until_complete(hass, fake_clock) ->
     assert coordinator.last_status == "complete"
     assert cover.calibration_travel_time is None
     assert entry.options[OPTION_FULL_TRAVEL_TIME_SECS] == 7.541
+
+
+class _FailingOpenCover(DummyCover):
+    """Cover whose anchoring open fails at the hub."""
+
+    async def async_open_cover(self, **kwargs):
+        """Fail like the client does on a hub error."""
+        self.calls.append(("open",))
+        raise HomeAssistantError("hub down")
+
+
+async def test_calibration_trial_aborts_on_hub_error(hass, fake_clock) -> None:
+    """A hub error during a trial ends calibration with status 'error'."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={},
+        options={
+            OPTION_EXPERIMENTAL_POSITIONING: True,
+            OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
+        },
+    )
+    entry.add_to_hass(hass)
+    runtime_data = WevolorRuntimeData(entry=entry, client=cast(Any, SimpleNamespace()))
+    coordinator = WevolorCalibrationCoordinator(hass, runtime_data)
+    cover = _FailingOpenCover()
+    coordinator.register_cover(cast(Any, cover))
+
+    await coordinator.async_start()
+    await fake_clock.settle()
+
+    assert cover.calls == [("open",)]
+    assert coordinator.last_status == "error"
+    assert coordinator.active is False
+    assert coordinator.awaiting_observation is False
+    assert cover.calibration_travel_time is None

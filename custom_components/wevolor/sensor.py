@@ -25,6 +25,7 @@ CALIBRATION_STATUS_OPTIONS = [
     "complete",
     "invalid_observation",
     "missing_cover",
+    "error",
 ]
 
 

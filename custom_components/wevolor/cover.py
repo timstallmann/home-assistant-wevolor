@@ -15,6 +15,7 @@ from homeassistant.components.cover import (
 )
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import WevolorRuntimeData
@@ -163,7 +164,8 @@ class WevolorShade(CoverEntity, RestoreEntity):
     async def async_open_cover(self, **kwargs):
         """Open the cover."""
         if self._last_full_open_monotonic is not None and (
-            time.monotonic() - self._last_full_open_monotonic < ASSUMED_FULL_STATE_TTL_SECS
+            time.monotonic() - self._last_full_open_monotonic
+            < ASSUMED_FULL_STATE_TTL_SECS
         ):
             _LOGGER.debug(
                 "Skipping redundant open for Wevolor cover %s; last full open was %.1fs ago",
@@ -185,15 +187,11 @@ class WevolorShade(CoverEntity, RestoreEntity):
             self._supports_positioning,
         )
         self.async_write_ha_state()
-        ok = await self._wevolor.open_blinds(self._channels)
-        if not ok:
-            _LOGGER.error(
-                "Wevolor open_blinds failed for cover %s; abandoning move",
-                self.entity_id,
-            )
-            self._clear_motion_state()
-            self.async_write_ha_state()
-            return
+        try:
+            await self._wevolor.open_blinds(self._channels)
+        except HomeAssistantError:
+            self._abandon_motion("open")
+            raise
         self._last_full_open_monotonic = time.monotonic()
         self._last_full_close_monotonic = None
         if self._supports_positioning:
@@ -206,7 +204,8 @@ class WevolorShade(CoverEntity, RestoreEntity):
     async def async_close_cover(self, **kwargs):
         """Close the cover."""
         if self._last_full_close_monotonic is not None and (
-            time.monotonic() - self._last_full_close_monotonic < ASSUMED_FULL_STATE_TTL_SECS
+            time.monotonic() - self._last_full_close_monotonic
+            < ASSUMED_FULL_STATE_TTL_SECS
         ):
             _LOGGER.debug(
                 "Skipping redundant close for Wevolor cover %s; last full close was %.1fs ago",
@@ -229,18 +228,14 @@ class WevolorShade(CoverEntity, RestoreEntity):
             self._treat_favorite_as_closed,
         )
         self.async_write_ha_state()
-        if self._treat_favorite_as_closed:
-            ok = await self._wevolor.favorite_blinds(self._channels)
-        else:
-            ok = await self._wevolor.close_blinds(self._channels)
-        if not ok:
-            _LOGGER.error(
-                "Wevolor close_blinds failed for cover %s; abandoning move",
-                self.entity_id,
-            )
-            self._clear_motion_state()
-            self.async_write_ha_state()
-            return
+        try:
+            if self._treat_favorite_as_closed:
+                await self._wevolor.favorite_blinds(self._channels)
+            else:
+                await self._wevolor.close_blinds(self._channels)
+        except HomeAssistantError:
+            self._abandon_motion("close")
+            raise
         self._last_full_close_monotonic = time.monotonic()
         self._last_full_open_monotonic = None
         if self._supports_positioning:
@@ -299,19 +294,14 @@ class WevolorShade(CoverEntity, RestoreEntity):
         self._begin_motion(direction)
         self.async_write_ha_state()
 
-        if direction == "opening":
-            ok = await self._wevolor.open_blinds(self._channels)
-        else:
-            ok = await self._wevolor.close_blinds(self._channels)
-        if not ok:
-            _LOGGER.error(
-                "Wevolor move command failed for cover %s (direction=%s); abandoning move",
-                self.entity_id,
-                direction,
-            )
-            self._clear_motion_state()
-            self.async_write_ha_state()
-            return
+        try:
+            if direction == "opening":
+                await self._wevolor.open_blinds(self._channels)
+            else:
+                await self._wevolor.close_blinds(self._channels)
+        except HomeAssistantError:
+            self._abandon_motion(f"move ({direction})")
+            raise
 
         _LOGGER.debug(
             "Scheduled partial move for Wevolor cover %s; direction=%s duration=%.3fs target=%s",
@@ -429,6 +419,18 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
         self._current_position = current_position
 
+    def _abandon_motion(self, command: str) -> None:
+        """Drop the motion started for a command the hub did not accept."""
+        _LOGGER.debug(
+            "Wevolor %s command failed for cover %s; abandoning move",
+            command,
+            self.entity_id,
+        )
+        # The blind did not move: keep the position from before the command
+        # (no elapsed-time sync, the request itself may have taken seconds).
+        self._clear_motion_state()
+        self.async_write_ha_state()
+
     def _clear_motion_state(self) -> None:
         """Clear in-flight motion state."""
         _LOGGER.debug(
@@ -524,6 +526,11 @@ class WevolorShade(CoverEntity, RestoreEntity):
                 "Scheduled completion cancelled for Wevolor cover %s", self.entity_id
             )
             return
+        except HomeAssistantError as err:
+            # Background task: nobody awaits it, so log instead of raising.
+            _LOGGER.error(
+                "Timed stop failed for Wevolor cover %s: %s", self.entity_id, err
+            )
 
     async def _async_handle_scheduled_completion(
         self,

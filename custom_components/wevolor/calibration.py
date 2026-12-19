@@ -7,6 +7,8 @@ from collections.abc import Callable
 import logging
 from typing import TYPE_CHECKING
 
+from homeassistant.exceptions import HomeAssistantError
+
 from .const import (
     CALIBRATION_SETTLE_SECONDS,
     CALIBRATION_TARGET_POSITION,
@@ -119,7 +121,9 @@ class WevolorCalibrationCoordinator:
         self._notify_listeners()
         self._task = self._hass.async_create_task(self._async_run_trial())
 
-    async def async_submit_observed_position(self, observed_open_percent: float) -> None:
+    async def async_submit_observed_position(
+        self, observed_open_percent: float
+    ) -> None:
         """Handle user-submitted midpoint observation."""
         if not self.active or not self.awaiting_observation:
             _LOGGER.debug(
@@ -192,6 +196,17 @@ class WevolorCalibrationCoordinator:
         except asyncio.CancelledError:
             _LOGGER.debug("Cancelled Wevolor calibration trial %s", self.trial_count)
             return
+        except HomeAssistantError as err:
+            # Hub rejected/timed out a move: abort calibration instead of
+            # asking the user to observe a position the blind never reached.
+            _LOGGER.error(
+                "Wevolor calibration trial %s aborted: %s", self.trial_count, err
+            )
+            self.active = False
+            self.awaiting_observation = False
+            self.last_status = "error"
+            self._cover.set_calibration_travel_time(None)
+            self._notify_listeners()
 
     async def _async_persist_travel_time(self, travel_time: float) -> None:
         """Persist a refined travel time into config-entry options."""

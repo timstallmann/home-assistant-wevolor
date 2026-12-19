@@ -24,22 +24,6 @@ def auto_enable_custom_integrations(enable_custom_integrations):
     yield
 
 
-@pytest.fixture(autouse=True)
-def reset_wevolor_client_locks(monkeypatch):
-    """Give every test a fresh per-host lock registry.
-
-    ``WevolorClient._locks_by_host`` is a class-level dict shared across the
-    whole process, so a lock created in one test's event loop would leak into
-    the next test (which runs on a new loop). Until the locks move into
-    ``hass.data`` (plan item B3) we swap in a fresh dict per test.
-    """
-    from custom_components.wevolor import wevolor_client
-
-    if hasattr(wevolor_client.WevolorClient, "_locks_by_host"):
-        monkeypatch.setattr(wevolor_client.WevolorClient, "_locks_by_host", {})
-    yield
-
-
 class _FakeTimeModule(types.ModuleType):
     """Stand-in for the ``time`` module whose ``monotonic`` follows FakeClock."""
 

@@ -33,9 +33,18 @@
           "adjusting": "Adjusting",
           "complete": "Complete",
           "invalid_observation": "Invalid observation",
-          "missing_cover": "Missing cover"
+          "missing_cover": "Missing cover",
+          "error": "Error"
         }
       }
+    }
+  },
+  "exceptions": {
+    "command_failed": {
+      "message": "Wevolor hub {host} did not accept the \"{action}\" command for channel(s) {channels}."
+    },
+    "command_timeout": {
+      "message": "Wevolor hub {host} did not respond to the \"{action}\" command for channel(s) {channels} in time."
     }
   },
   "options": {
