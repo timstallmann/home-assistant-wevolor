@@ -37,7 +37,20 @@ def _create_cover(
     cover.entity_id = "cover.wevolor_office"
     cover.hass = hass
     cover.async_write_ha_state = Mock()
+    _CREATED_COVERS.append(cover)
     return cover
+
+
+_CREATED_COVERS: list[WevolorShade] = []
+
+
+@pytest.fixture(autouse=True)
+def _cancel_cover_timers():
+    """Cancel completion timers tests leave behind (lingering-timer check)."""
+    yield
+    for created in _CREATED_COVERS:
+        created._cancel_completion_timer()
+    _CREATED_COVERS.clear()
 
 
 @pytest.fixture
