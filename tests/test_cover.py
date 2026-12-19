@@ -8,7 +8,12 @@ import pytest
 from homeassistant.components.cover import CoverEntityFeature
 from homeassistant.exceptions import HomeAssistantError
 
-from custom_components.wevolor.cover import MAX_POSITION, MIN_POSITION, WevolorShade
+from custom_components.wevolor.cover import (
+    ANCHOR_TTL_SECS,
+    MAX_POSITION,
+    MIN_POSITION,
+    WevolorShade,
+)
 
 
 def _create_cover(
@@ -252,3 +257,173 @@ async def test_failed_tilt_raises(hass) -> None:
 
     with pytest.raises(HomeAssistantError):
         await cover.async_open_cover_tilt()
+
+
+# ---------------------------------------------------------------------------
+# C1: explicit open/close always send; set_position skips anchored endpoints
+# ---------------------------------------------------------------------------
+
+
+async def test_open_cover_twice_sends_twice(cover, fake_clock) -> None:
+    """Explicit open_cover is never suppressed, even right after a full open."""
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+
+    assert cover._wevolor.open_blinds.await_count == 2
+
+
+async def test_close_cover_twice_sends_twice(cover, fake_clock) -> None:
+    """Explicit close_cover is never suppressed, even right after a full close."""
+    await cover.async_close_cover()
+    await fake_clock.advance(10.0)
+    await cover.async_close_cover()
+    await fake_clock.advance(10.0)
+
+    assert cover._wevolor.close_blinds.await_count == 2
+
+
+async def test_set_position_skips_anchored_endpoint(cover, fake_clock) -> None:
+    """set_position(100) right after a completed full open sends nothing."""
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+    cast(Mock, cover.async_write_ha_state).reset_mock()
+
+    await cover.async_set_cover_position(position=100)
+
+    assert cover._wevolor.open_blinds.await_count == 1
+    assert not cover.is_opening
+    assert cover.current_cover_position == MAX_POSITION
+    cast(Mock, cover.async_write_ha_state).assert_not_called()
+
+
+async def test_set_position_zero_skips_anchored_close(cover, fake_clock) -> None:
+    """set_position(0) after a completed full close sends nothing."""
+    await cover.async_close_cover()
+    await fake_clock.advance(10.0)
+
+    await cover.async_set_cover_position(position=0)
+
+    assert cover._wevolor.close_blinds.await_count == 1
+
+
+async def test_set_position_skips_anchored_partial_move(cover, fake_clock) -> None:
+    """A completed timed move anchors its target too."""
+    await cover.async_set_cover_position(position=50)
+    await fake_clock.advance(5.0)
+    cover._wevolor.stop_blinds.assert_awaited_once()
+
+    await cover.async_set_cover_position(position=50)
+
+    cover._wevolor.close_blinds.assert_awaited_once()
+    cover._wevolor.stop_blinds.assert_awaited_once()
+
+
+async def test_set_position_sends_after_anchor_ttl(cover, fake_clock) -> None:
+    """After ANCHOR_TTL_SECS the endpoint is re-sent (and re-anchored)."""
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+
+    await fake_clock.advance(ANCHOR_TTL_SECS - 20.0)
+    await cover.async_set_cover_position(position=100)
+    assert cover._wevolor.open_blinds.await_count == 1
+
+    await fake_clock.advance(20.0)
+    await cover.async_set_cover_position(position=100)
+    assert cover._wevolor.open_blinds.await_count == 2
+
+    # The re-send re-anchors.
+    await fake_clock.advance(0)
+    await cover.async_set_cover_position(position=100)
+    assert cover._wevolor.open_blinds.await_count == 2
+
+
+async def test_set_position_sends_after_restart(hass, fake_clock) -> None:
+    """A restored position is never anchored: the first endpoint command sends."""
+    cover = _create_cover(hass)
+    cover.async_get_last_state = AsyncMock(
+        return_value=SimpleNamespace(attributes={"current_position": 100})
+    )
+    await cover.async_added_to_hass()
+    assert cover.current_cover_position == MAX_POSITION
+
+    await cover.async_set_cover_position(position=100)
+
+    cast(AsyncMock, cover._wevolor).open_blinds.assert_awaited_once_with([1])
+
+
+async def test_set_position_sends_after_stop(cover, fake_clock) -> None:
+    """Stop clears the anchor, even when the blind was already at the endpoint."""
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+    await cover.async_stop_cover()
+
+    await cover.async_set_cover_position(position=100)
+
+    assert cover._wevolor.open_blinds.await_count == 2
+
+
+async def test_set_position_sends_after_favorite(cover, fake_clock) -> None:
+    """A Favorite press clears the anchor; open after favorite always sends."""
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+
+    cover.async_favorite_sent()
+    await cover.async_set_cover_position(position=100)
+    assert cover._wevolor.open_blinds.await_count == 2
+
+    await fake_clock.advance(0)
+    cover.async_favorite_sent()
+    await cover.async_open_cover()
+    assert cover._wevolor.open_blinds.await_count == 3
+
+
+async def test_set_position_not_skipped_while_moving(cover, fake_clock) -> None:
+    """While moving, set_position to the anchored endpoint still sends."""
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+    await cover.async_set_cover_position(position=50)
+    await fake_clock.advance(1.0)
+    assert cover.is_closing
+
+    await cover.async_set_cover_position(position=100)
+
+    assert cover._wevolor.open_blinds.await_count == 2
+    assert cover.is_opening
+
+
+async def test_unanchored_partial_equal_target_is_noop(cover, fake_clock) -> None:
+    """A partial target equal to the (unanchored) estimate sends nothing."""
+    cover._current_position = 40
+
+    await cover.async_set_cover_position(position=40)
+
+    cover._wevolor.open_blinds.assert_not_awaited()
+    cover._wevolor.close_blinds.assert_not_awaited()
+    assert cover.current_cover_position == 40
+    assert cover._target_position is None
+
+
+async def test_failed_open_does_not_anchor(cover, fake_clock) -> None:
+    """A failed open leaves nothing anchored: the next set_position(100) sends."""
+    cover._wevolor.open_blinds.side_effect = HomeAssistantError("boom")
+    with pytest.raises(HomeAssistantError):
+        await cover.async_open_cover()
+    cover._wevolor.open_blinds.side_effect = None
+
+    await cover.async_set_cover_position(position=100)
+
+    assert cover._wevolor.open_blinds.await_count == 2
+
+
+async def test_tilt_keeps_anchor(hass, fake_clock) -> None:
+    """Tilt commands don't touch the anchor."""
+    cover = _create_cover(hass)
+    await cover.async_open_cover()
+    await fake_clock.advance(10.0)
+
+    await cover.async_close_cover_tilt()
+    await cover.async_set_cover_position(position=100)
+
+    assert cast(AsyncMock, cover._wevolor).open_blinds.await_count == 1

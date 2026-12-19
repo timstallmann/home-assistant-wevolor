@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from homeassistant.components.button import ButtonEntity
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import generate_entity_id
@@ -37,6 +39,11 @@ async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entitie
                 runtime_data.get(CONFIG_HOST),
                 channels,
                 runtime_data.get(CONFIG_NAME),
+                on_sent=lambda: (
+                    runtime_data.cover.async_favorite_sent()
+                    if runtime_data.cover is not None
+                    else None
+                ),
             )
         )
     if (
@@ -67,10 +74,14 @@ class WevolorFavoriteButton(ButtonEntity):
         host: str,
         channels: list[int],
         name: str,
+        on_sent: Callable[[], None] | None = None,
     ):
-        super().__init__()
         """Set up wevolor and channel properties."""
+        super().__init__()
         self._wevolor = wevolor
+        # Called after a successful favorite command (lets the cover entity
+        # drop its position anchor / in-flight move tracking).
+        self._on_sent = on_sent
         self._channels = channels
         self._attr_name = f"Wevolor {name} to Favorite Position"
         self._attr_icon = "mdi:heart"
@@ -87,6 +98,8 @@ class WevolorFavoriteButton(ButtonEntity):
         """Set this channel to favorite position."""
         if self._wevolor:
             await self._wevolor.favorite_blinds(self._channels)
+            if self._on_sent is not None:
+                self._on_sent()
 
 
 class WevolorStartCalibrationButton(ButtonEntity):

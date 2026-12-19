@@ -14,7 +14,7 @@ from homeassistant.components.cover import (
     CoverEntityFeature,
 )
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.restore_state import RestoreEntity
 
@@ -38,8 +38,11 @@ MIN_POSITION = 0
 MAX_POSITION = 100
 MIN_POSITION_DELTA = 1
 
-# Re-send a full open/close at most once per 12h to spare the relay remote's battery.
-ASSUMED_FULL_STATE_TTL_SECS = 12 * 60 * 60
+# How long a position reached by a command we actually sent counts as
+# "anchored". While anchored, a set_position to that same position is skipped
+# (no HTTP call) to spare the relay remote's battery. Monotonic and in-memory
+# only: after a restart nothing is anchored, so the first command always sends.
+ANCHOR_TTL_SECS = 12 * 60 * 60
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entities):
@@ -58,6 +61,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry, async_add_entitie
         runtime_data.get(OPTION_FULL_TRAVEL_TIME_SECS),
         runtime_data.get(OPTION_TREAT_FAVORITE_AS_CLOSED, False),
     )
+    runtime_data.cover = entity
     if runtime_data.calibration is not None:
         runtime_data.calibration.register_cover(entity)
     entities = [entity]
@@ -111,8 +115,9 @@ class WevolorShade(CoverEntity, RestoreEntity):
         self._movement_started_monotonic: float | None = None
         self._movement_start_position: int | None = None
         self._scheduled_completion_task: asyncio.Task[None] | None = None
-        self._last_full_open_monotonic: float | None = None
-        self._last_full_close_monotonic: float | None = None
+        # Position confirmed by a successfully sent command and when (monotonic).
+        self._anchor_position: int | None = None
+        self._anchor_monotonic: float | None = None
 
         if experimental_positioning and full_travel_time_secs is not None:
             self._attr_supported_features |= CoverEntityFeature.SET_POSITION
@@ -147,8 +152,8 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
     async def async_stop_cover(self, **kwargs):
         """Stop motion."""
-        self._last_full_open_monotonic = None
-        self._last_full_close_monotonic = None
+        # A position derived from a stop is only an estimate: un-anchor it.
+        self._clear_anchor()
         _LOGGER.debug(
             "Stopping Wevolor cover %s; current=%s target=%s direction=%s",
             self.entity_id,
@@ -163,16 +168,6 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
     async def async_open_cover(self, **kwargs):
         """Open the cover."""
-        if self._last_full_open_monotonic is not None and (
-            time.monotonic() - self._last_full_open_monotonic
-            < ASSUMED_FULL_STATE_TTL_SECS
-        ):
-            _LOGGER.debug(
-                "Skipping redundant open for Wevolor cover %s; last full open was %.1fs ago",
-                self.entity_id,
-                time.monotonic() - self._last_full_open_monotonic,
-            )
-            return
         if self._supports_positioning:
             current_position = self.current_cover_position
             if current_position is None:
@@ -192,8 +187,6 @@ class WevolorShade(CoverEntity, RestoreEntity):
         except HomeAssistantError:
             self._abandon_motion("open")
             raise
-        self._last_full_open_monotonic = time.monotonic()
-        self._last_full_close_monotonic = None
         if self._supports_positioning:
             self._schedule_completion_for_duration(
                 self._travel_time_for_delta(MAX_POSITION - current_position),
@@ -203,16 +196,6 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
     async def async_close_cover(self, **kwargs):
         """Close the cover."""
-        if self._last_full_close_monotonic is not None and (
-            time.monotonic() - self._last_full_close_monotonic
-            < ASSUMED_FULL_STATE_TTL_SECS
-        ):
-            _LOGGER.debug(
-                "Skipping redundant close for Wevolor cover %s; last full close was %.1fs ago",
-                self.entity_id,
-                time.monotonic() - self._last_full_close_monotonic,
-            )
-            return
         if self._supports_positioning:
             current_position = self.current_cover_position
             if current_position is None:
@@ -236,8 +219,6 @@ class WevolorShade(CoverEntity, RestoreEntity):
         except HomeAssistantError:
             self._abandon_motion("close")
             raise
-        self._last_full_close_monotonic = time.monotonic()
-        self._last_full_open_monotonic = None
         if self._supports_positioning:
             self._schedule_completion_for_duration(
                 self._travel_time_for_delta(current_position - MIN_POSITION),
@@ -252,6 +233,21 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
         requested_position = kwargs[ATTR_POSITION]
         target_position = self._clamp_position(requested_position)
+        if self._movement_direction is None and self._is_anchored_at(target_position):
+            # Endpoint-skip: the blind was sent to exactly this position by a
+            # command that succeeded less than ANCHOR_TTL_SECS ago and nothing
+            # has moved it since (as far as we know), so spare the remote.
+            # Explicit open_cover/close_cover never take this path.
+            _LOGGER.debug(
+                "Skipping set position %s for Wevolor cover %s; already there "
+                "(anchored %.1fs ago)",
+                target_position,
+                self.entity_id,
+                time.monotonic() - (self._anchor_monotonic or 0.0),
+            )
+            return
+        # Not anchored: endpoints always re-send (this re-anchors the
+        # estimate, e.g. after a restart, a stop or a favorite press).
         if target_position == MIN_POSITION:
             _LOGGER.debug(
                 "Set position requested full close for Wevolor cover %s; delegating to close_cover",
@@ -282,15 +278,18 @@ class WevolorShade(CoverEntity, RestoreEntity):
             position_delta,
         )
         if abs(position_delta) < MIN_POSITION_DELTA:
-            self._current_position = target_position
-            self._target_position = target_position
-            self.async_write_ha_state()
+            # Partial target equal to an un-anchored estimate: nothing to do.
+            # Sending a timed move of zero length cannot re-anchor a partial
+            # position anyway (only endpoints are physical references).
+            _LOGGER.debug(
+                "Wevolor cover %s already at estimated position %s; not moving",
+                self.entity_id,
+                target_position,
+            )
             return
 
         direction: MovementDirection = "opening" if position_delta > 0 else "closing"
         self._target_position = target_position
-        self._last_full_open_monotonic = None
-        self._last_full_close_monotonic = None
         self._begin_motion(direction)
         self.async_write_ha_state()
 
@@ -376,6 +375,7 @@ class WevolorShade(CoverEntity, RestoreEntity):
 
         self._sync_current_position()
         self._cancel_scheduled_stop()
+        self._clear_anchor()
         self._movement_direction = direction
         self._movement_started_monotonic = time.monotonic()
         self._movement_start_position = self._current_position
@@ -555,6 +555,48 @@ class WevolorShade(CoverEntity, RestoreEntity):
         if send_stop:
             _LOGGER.debug("Issuing timed stop for Wevolor cover %s", self.entity_id)
             await self._wevolor.stop_blinds(self._channels)
+        self._set_anchor()
+
+    def _set_anchor(self) -> None:
+        """Anchor the current estimate: a command we sent put the blind there."""
+        self._anchor_position = self._current_position
+        self._anchor_monotonic = time.monotonic()
+
+    def _clear_anchor(self) -> None:
+        """Forget the anchor; the estimate is no longer backed by a command."""
+        self._anchor_position = None
+        self._anchor_monotonic = None
+
+    def _is_anchored_at(self, position: int) -> bool:
+        """Return whether *position* is the anchored, still-valid estimate."""
+        return (
+            self._anchor_position is not None
+            and self._anchor_monotonic is not None
+            and self._anchor_position == position
+            and self._current_position == position
+            and time.monotonic() - self._anchor_monotonic < ANCHOR_TTL_SECS
+        )
+
+    @callback
+    def async_favorite_sent(self) -> None:
+        """Handle a Favorite command sent outside this entity (Favorite button).
+
+        The blind is now heading to the favorite position, which this entity
+        cannot map onto its 0-100 scale: stop tracking any move in progress
+        (so a pending timed stop doesn't interrupt the favorite move), keep the
+        current estimate and drop the anchor, so the next set_position to an
+        endpoint sends again.
+        """
+        _LOGGER.debug(
+            "Favorite sent for Wevolor cover %s; un-anchoring estimate %s",
+            self.entity_id,
+            self._current_position,
+        )
+        self._sync_current_position()
+        self._clear_motion_state()
+        self._clear_anchor()
+        if self.hass is not None:
+            self.async_write_ha_state()
 
     def _clamp_position(self, position: int | float) -> int:
         """Clamp a position to HA cover bounds."""

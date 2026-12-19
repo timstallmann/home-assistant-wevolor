@@ -1,5 +1,7 @@
 """Tests for setting up the Wevolor integration."""
 
+from unittest.mock import AsyncMock, patch
+
 from homeassistant.helpers import device_registry
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from homeassistant.helpers import entity_registry
@@ -160,3 +162,45 @@ async def test_calibration_button_unaffected_by_treat_favorite_as_closed(hass) -
     entity_ids = {e.entity_id for e in registry.entities.values()}
     assert "button.wevolor_all_blinds_start_calibration" in entity_ids
     assert "button.wevolor_all_blinds_to_favorite_position" not in entity_ids
+
+
+async def test_favorite_button_press_unanchors_cover(hass, fake_clock) -> None:
+    """Pressing Favorite tells the cover its anchored position is stale."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=_COMMON_DATA,
+        options={
+            OPTION_EXPERIMENTAL_POSITIONING: True,
+            OPTION_FULL_TRAVEL_TIME_SECS: 10.0,
+        },
+    )
+    entry.add_to_hass(hass)
+    hub = AsyncMock()
+    with patch("custom_components.wevolor.wevolor_client.Wevolor", return_value=hub):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    cover = hass.data[DOMAIN][entry.entry_id].cover
+    assert cover is not None
+    await hass.services.async_call(
+        "cover", "open_cover", {"entity_id": "cover.wevolor_all_blinds"}, blocking=True
+    )
+    await fake_clock.advance(10.0)
+    assert cover._is_anchored_at(100)
+
+    await hass.services.async_call(
+        "button",
+        "press",
+        {"entity_id": "button.wevolor_all_blinds_to_favorite_position"},
+        blocking=True,
+    )
+
+    hub.favorite_blinds.assert_awaited_once()
+    assert not cover._is_anchored_at(100)
+    await hass.services.async_call(
+        "cover",
+        "set_cover_position",
+        {"entity_id": "cover.wevolor_all_blinds", "position": 100},
+        blocking=True,
+    )
+    assert hub.open_blinds.await_count == 2

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -12,6 +12,9 @@ from homeassistant.core import HomeAssistant
 from .calibration import WevolorCalibrationCoordinator
 from .const import CONFIG_HOST, DOMAIN
 from .wevolor_client import WevolorClient
+
+if TYPE_CHECKING:
+    from .cover import WevolorShade
 
 PLATFORMS: list[str] = [
     Platform.COVER,
@@ -28,6 +31,8 @@ class WevolorRuntimeData:
     client: WevolorClient
     entry: ConfigEntry
     calibration: WevolorCalibrationCoordinator | None = None
+    # The entry's cover entity, once the cover platform has set it up.
+    cover: WevolorShade | None = None
 
     def get(self, key: str, default: Any | None = None) -> Any:
         """Return a merged config value, preferring options over entry data."""
